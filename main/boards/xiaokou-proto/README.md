@@ -20,12 +20,12 @@ python scripts/build.py xiaokou-proto --name xiaokou-proto --language zh-CN --wa
 idf.py -p COM6 flash monitor
 ```
 
-合并镜像为 `build/merged-binary.bin`，从 Flash 偏移 `0x0` 烧录。自动下载失败时，按住 `BOOT`、轻按并松开 `RST`、松开 `BOOT`，然后检查下载模式下的 COM 号。
+合并镜像为 `build/merged-binary.bin`，烧录起始地址为 Flash `0x0`。自动下载失败时，按住 `BOOT`、轻按并松开 `RST`、松开 `BOOT`，然后检查下载模式下的 COM 号。烧录校验通过后若设备停在下载模式，松开 `BOOT` 并轻按 `RST` 启动固件。
 
 ## 联调
 
 1. 首次开机自动进入热点配网。运行中长按 `BOOT` 约两秒可重新配网。串口的 `Display` 日志会显示实际热点名和本地配网页地址。
-2. 在配网页选择 2.4 GHz Wi-Fi。设备联网后，串口和喇叭会提示绑定码。在小智控制台用此码添加设备。 [小智配网与绑定文档](https://docs.xiaozhi.me/zh/getting-started/wifi-and-binding.html)
+2. 在配网页选择 2.4 GHz Wi-Fi。设备联网后，串口和喇叭会提示绑定码。在小智控制台用此码添加设备。见[小智配网与绑定文档](https://docs.xiaozhi.me/zh/getting-started/wifi-and-binding.html)。
 3. 等待设备进入 `idle`，短按 `BOOT`，在 `listening` 状态询问“今天天气怎么样”。串口显示识别文字和回复文字，喇叭播报中文回答。
 4. 收音时串口报告 `INMP441 peak L=… R=…`。靠近左右两麦分别说话，检查相应声道电平上升。按一次外接静音键切换到 `Microphone muted`，收音帧置零。再按一次恢复收音。
 
