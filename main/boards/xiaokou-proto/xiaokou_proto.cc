@@ -6,6 +6,8 @@
 
 #include <esp_log.h>
 
+#include "xiaokou_hal_esp/servo_subsystem.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -100,6 +102,18 @@ public:
         mute_button_.OnClick([this]() {
             Application::GetInstance().Schedule([this]() { GetAudioCodec()->ToggleMute(); });
         });
+
+        // M3-A：双臂 MG90S 舵机底座 + `servo` 串口调试命令（USB-Serial-JTAG）。
+        auto& servo = xk::hal::esp::ServoSubsystem::Instance();
+        xk::hal::esp::ServoSubsystemConfig servo_config;
+        servo_config.arm_left_pin = kArmLeftPwm;
+        servo_config.arm_right_pin = kArmRightPwm;
+        const esp_err_t servo_err = servo.Start(servo_config);
+        if (servo_err != ESP_OK) {
+            ESP_LOGE(kTag, "servo subsystem start failed: %s", esp_err_to_name(servo_err));
+        } else if (servo.StartConsole() != ESP_OK) {
+            ESP_LOGW(kTag, "servo console unavailable (UART/USB-Serial-JTAG busy?)");
+        }
     }
 
     XiaokouProtoAudioCodec* GetAudioCodec() override {

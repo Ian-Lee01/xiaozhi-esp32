@@ -1188,6 +1188,11 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT AND IDF_VERSION_MAJOR LESS 6)
         espressif__touch_button_sensor
     )
 endif()
+# XiaoKou 自定义组件（firmware/components/xiaokou_core、xiaokou_hal_esp）：
+# M3-A 双臂 MG90S + servo CLI 起接入；M3-B/M4 传感器继续复用同一组件目录。
+# 注意：ESP-IDF 在 Kconfig 解析前的 EARLY_EXPANSION 阶段就会采集组件依赖，
+# 因此这里必须无条件声明（不能包在 CONFIG_BOARD_TYPE_* 的 if 里，否则被裁剪）。
+# 组件内部已按目标/console 后端做条件编译，非 xiaokou-proto 板型不会启用舵机。
 if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
     list(APPEND MAIN_PRIV_REQUIRES_EXTRA
         esp_driver_sdmmc
@@ -1228,6 +1233,7 @@ idf_component_register(SRCS ${SOURCES}
                         bt
                         fatfs
                         xiaozhi-fonts
+                        xiaokou_hal_esp
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 
