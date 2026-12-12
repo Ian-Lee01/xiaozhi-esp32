@@ -116,7 +116,8 @@ void RegisterXiaokouRobotTools() {
     mcp.AddTool("self.robot.look",
                 "Turn the head to look at the user. direction: left|right|up|down|center. "
                 "Optional pan_deg/tilt_deg override the direction when non-zero "
-                "(pan 80..220, tilt 105..195, 150 is straight ahead).",
+                "(pan 80..220, tilt 105..195, 150 is straight ahead). "
+                "中文：转头看用户/向左看/向右看/抬头/低头/看向中间。",
                 PropertyList({Property("direction", kPropertyTypeString, std::string("center")),
                               Property("pan_deg", kPropertyTypeInteger, 0, -1, 360),
                               Property("tilt_deg", kPropertyTypeInteger, 0, -1, 360)}),
@@ -157,22 +158,28 @@ void RegisterXiaokouRobotTools() {
                         return std::string(reply);
                     });
     };
-    gesture_tool("self.robot.nod", "Nod the head up and down as agreement.", ActionId::Nod,
-                 "nodding");
-    gesture_tool("self.robot.shake_head", "Shake the head left and right as disagreement.",
+    gesture_tool("self.robot.nod", "Nod the head up and down as agreement. 中文：点头/同意/是的.",
+                 ActionId::Nod, "nodding");
+    gesture_tool("self.robot.shake_head",
+                 "Shake the head left and right as disagreement. 中文：摇头/不同意/不是.",
                  ActionId::Shake, "shaking head");
     gesture_tool("self.robot.wave",
-                 "Raise and swing one arm to wave hello/goodbye, with a happy face.",
+                 "Raise and swing one arm to wave hello/goodbye, with a happy face. "
+                 "中文：挥手/挥挥手/打招呼/再见/摆手.",
                  ActionId::Wave, "waving");
-    gesture_tool("self.robot.stretch", "Stretch both arms and the head like waking up.",
+    gesture_tool("self.robot.stretch",
+                 "Stretch both arms and the head like waking up. 中文：伸懒腰/起床/舒展.",
                  ActionId::Stretch, "stretching");
-    gesture_tool("self.robot.home", "Return the head and both arms to the neutral pose.",
+    gesture_tool("self.robot.home",
+                 "Return the head and both arms to the neutral pose. "
+                 "中文：回正/恢复原位/回到中间.",
                  ActionId::Home, "back to neutral");
 
     mcp.AddTool("self.robot.set_emotion",
                 "Change the vector-face expression. emotion: neutral|happy|sad|angry|"
                 "surprised|sleepy|dizzy|love|thinking|listening|speaking|confused "
-                "(use angry for a funny grumpy face, surprised/confused for a funny face).",
+                "(use angry for a funny grumpy face, surprised/confused for a funny face). "
+                "中文：表情/做个鬼脸（用 angry 或 surprised/confused）/笑/生气/难过/惊讶.",
                 PropertyList({Property("emotion", kPropertyTypeString, std::string("neutral"))}),
                 [](const PropertyList& properties) -> ToolResult {
                     const std::string emotion = properties["emotion"].value<std::string>();
@@ -186,8 +193,9 @@ void RegisterXiaokouRobotTools() {
                 });
 
     mcp.AddTool("self.robot.get_status",
-                "Read the robot head/arm motion status and current expression.", PropertyList(),
-                [](const PropertyList&) -> ToolResult { return HeadStatusText(); });
+                "Read the robot head/arm motion status and current expression. "
+                "中文：查询头部/手臂状态和当前表情.",
+                PropertyList(), [](const PropertyList&) -> ToolResult { return HeadStatusText(); });
 
     esp_console_cmd_t command = {};
     command.command = "mcp";
