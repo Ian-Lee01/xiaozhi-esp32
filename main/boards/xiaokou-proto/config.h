@@ -4,7 +4,8 @@
 #include <driver/gpio.h>
 
 inline constexpr int kMicSampleRate = 16000;
-inline constexpr int kSpeakerSampleRate = 24000;
+// The MAX98357A supports a 48 kHz LRCLK; the audio service resamples cloud audio.
+inline constexpr int kSpeakerSampleRate = 48000;
 inline constexpr gpio_num_t kMicWs = GPIO_NUM_4;
 inline constexpr gpio_num_t kMicSck = GPIO_NUM_5;
 inline constexpr gpio_num_t kMicData = GPIO_NUM_6;

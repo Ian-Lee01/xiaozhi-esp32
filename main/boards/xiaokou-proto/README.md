@@ -10,7 +10,7 @@
 | 对话和配网 | 板载 `BOOT`（`GPIO0`，按下为低）。 |
 | 麦克风静音 | `GPIO3` 到 GND 的常开轻触按键。上电及复位时松开。 |
 
-外部 5 V 电源与开发板共地，开发板 `5Vin` 悬空。固件以 16 kHz 读取双声道麦克风，平均为单声道 PCM 后进入小智语音链路。功放输出为 24 kHz，首次启动音量为 30%。
+外部 5 V 电源与开发板共地，开发板 `5Vin` 悬空。固件以 16 kHz 读取双声道麦克风，平均为单声道 PCM 后进入小智语音链路。云端音频在设备上重采样，MAX98357A 使用 48 kHz 的 `LRC` 时钟。默认音量为 30%。 [MAX98357A 数据手册](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf#page=19)
 
 ## 构建与烧录
 
@@ -27,10 +27,12 @@ idf.py -p COM6 flash monitor
 
 1. 首次开机自动进入热点配网。运行中长按 `BOOT` 约两秒可重新配网。串口的 `Display` 日志会显示实际热点名和本地配网页地址。
 2. 在配网页选择 2.4 GHz Wi-Fi。设备联网后，串口和喇叭会提示绑定码。在小智控制台用此码添加设备。见[小智配网与绑定文档](https://docs.xiaozhi.me/zh/getting-started/wifi-and-binding.html)。
-3. 等待设备进入 `idle`，短按 `BOOT`，在 `listening` 状态询问“今天天气怎么样”。串口显示识别文字和回复文字，喇叭播报中文回答。
+3. 等待设备进入 `idle`，短按 `BOOT` 开始录音，在 `listening` 状态询问“今天天气怎么样”，说完再短按一次结束录音。串口显示识别文字和回复文字，喇叭播报中文回答。
 4. 收音时串口报告 `INMP441 peak L=… R=…`。靠近左右两麦分别说话，检查相应声道电平上升。按一次外接静音键切换到 `Microphone muted`，收音帧置零。再按一次恢复收音。
 
 配网期间可短按 `BOOT` 录音，再短按一次回放，用来单独检查本地音频链路。
+
+提示音无声时，先量功放端 `VIN`、`SD` 对 `GND` 的电压。`SD` 接近 0 V 时功放关断。断开 USB 和外部 5 V 后，测两块板的 `GND` 之间是否导通，再从 ESP32 的排针焊点逐根测到功放的 `DIN`、`BCLK`、`LRC` 焊点。检查喇叭的两根线是否分别压紧在 `+`、`−` 端子中。 [MAX98357A 数据手册](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf#page=17)
 
 ## M3-A：双臂 MG90S 与 `servo` 调试命令
 
@@ -77,3 +79,20 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 雷达在前方 0.3–3 m 内优先选最近目标，靠坐标持续跟随。候选持续 400 ms 比当前目标近至少
 0.3 m 时切换。短时丢失保留视线 350 ms，随后矢量眼睛回中。无屏原型可从
 `gaze_x` 和 `eye_cx` 读取眼睛引擎的输出。
+
+## M2-A 音频链路诊断
+
+| 串口命令 | 输出或动作 |
+| --- | --- |
+| `audio status` | 打印编解码器采样率（麦 16 kHz / 扬声器 48 kHz）、通道数、音量、输入输出使能与设备状态。 |
+| `audio play [success\|popup\|welcome\|exclamation\|wificonfig]` | 走 `AudioService::PlaySound` 的本地提示音播放链路（解码→重采样→I²S→功放），默认 `success`。 |
+| `audio mic [ms]` | 用 `AudioService::ReadAudioData` 采集麦克风，打印帧数、均值、RMS、峰值与 50/100/500/1k/2k/4k Hz 的 Goertzel 幅值。 |
+| `audio tone [Hz] [ms] [volume]` | 绕过解码，直接向 I²S 写单音正弦（默认 1000 Hz / 1000 ms / 音量 50），用于人耳确认外放或万用表测功放输出。 |
+| `audio selftest [Hz] [volume]` | 先采静音基线，再依次播放 `success` 提示音与 1.5 s 单音，同时用双 INMP441 采声做 RMS + Goertzel 频率选择性判定，最后输出 `[audio] selftest RESULT=PASS/FAIL`。 |
+
+`audio selftest` 用麦克风回声判断功放与喇叭是否真的发声，因此不需要人耳即可在台架上
+自动验证 I²S → MAX98357A → 喇叭 → 麦克风 的整条外放链路。`tools/hil/audio_hil_test.py`
+会依次调用 `audio status`、`audio mic` 与 `audio selftest` 并断言结果（测试期间若外放
+正常，会听到约 1.5 秒的 1 kHz 提示音）。直接操作 codec 前后会等待 `AudioService` 的
+电源计时器自行停止，避免它在采样中途关闭麦克风或功放。
+

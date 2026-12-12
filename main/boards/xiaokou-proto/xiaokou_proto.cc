@@ -17,6 +17,8 @@
 namespace {
 
 constexpr char kTag[] = "XiaokouProto";
+// A 16-bit shift preserves the native scale. Use 12 dB of digital gain for speech.
+constexpr int kMicPcmShift = 14;
 
 class XiaokouProtoAudioCodec : public NoAudioCodecSimplex {
 public:
@@ -61,8 +63,8 @@ private:
                 peak_left_ = peak_right_ = measured_samples_ = 0;
             } else {
                 for (int i = 0; i < frames; ++i) {
-                    const int left = stereo_buffer_[i][0] >> 12;
-                    const int right = stereo_buffer_[i][1] >> 12;
+                    const int left = stereo_buffer_[i][0] >> kMicPcmShift;
+                    const int right = stereo_buffer_[i][1] >> kMicPcmShift;
                     peak_left_ = std::max(peak_left_, std::abs(left));
                     peak_right_ = std::max(peak_right_, std::abs(right));
                     // The uplink takes mono PCM. Average in 32 bits before clipping to PCM16.
@@ -89,7 +91,12 @@ public:
         boot_button_.OnClick([]() {
             auto& app = Application::GetInstance();
             const auto state = app.GetDeviceState();
-            if (state != kDeviceStateStarting && state != kDeviceStateActivating) {
+            if (state == kDeviceStateIdle || state == kDeviceStateNotifying) {
+                app.StartListening();
+            } else if (state == kDeviceStateListening) {
+                app.StopListening();
+            } else if (state == kDeviceStateWifiConfiguring || state == kDeviceStateAudioTesting ||
+                       state == kDeviceStateSpeaking) {
                 app.ToggleChatState();
             }
         });
