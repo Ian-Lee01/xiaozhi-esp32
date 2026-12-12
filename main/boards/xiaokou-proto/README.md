@@ -81,7 +81,7 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 ## M3-B 头部 SCS0009 总线与 MCP 动作工具
 
 头部两轴为飞特 `SCS0009` 总线舵机，经 `FE-URT-2` 转接板接 UART1：`TX=GPIO42`、
-`RX=GPIO40`、1 Mbps 8N1（信号交叉 `GPIO42→RXD`、`GPIO40→TXD`；转接板电平拨 `3V3`，
+`RX=GPIO40`、1 Mbps 8N1（官方手册直连 `GPIO42→TXD`、`GPIO40→RXD`；转接板电平拨 `3V3`，
 DC 5V 直供底部 `TTL-Bus`，Type-C 悬空）。`pan=ID1`、`tilt=ID2`，出厂单颗改 ID 前先写
 `0x30=0` 解锁 EPROM。协议与内存表见 `docs/飞特总线舵机资料/`。
 
