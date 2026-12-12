@@ -4,9 +4,11 @@
 #include "config.h"
 #include "wifi_board.h"
 #include "xiaokou_peripherals.h"
+#include "xiaokou_robot_mcp.h"
 
 #include <esp_log.h>
 
+#include "xiaokou_hal_esp/head_subsystem.h"
 #include "xiaokou_hal_esp/servo_subsystem.h"
 
 #include <algorithm>
@@ -111,10 +113,26 @@ public:
         servo_config.arm_right_pin = kArmRightPwm;
         const esp_err_t servo_err = servo.Start(servo_config);
         StartXiaokouPeripherals();
+
+        // M3-B：头部 2×SCS0009 总线舵机、动作原语、被掰头保护与 self.robot.* MCP 工具。
+        auto& head = xk::hal::esp::HeadSubsystem::Instance();
+        xk::hal::esp::HeadSubsystemConfig head_config;
+        head_config.tx_pin = kScsTx;
+        head_config.rx_pin = kScsRx;
+        head_config.baud_rate = kScsBaudRate;
+        head.SetExpressionSink([](const char* expression_id) {
+            XiaokouRequestFaceExpression(expression_id);
+        });
+        const esp_err_t head_err = head.Start(head_config);
+        RegisterXiaokouRobotTools();
+
         if (servo_err != ESP_OK) {
             ESP_LOGE(kTag, "servo subsystem start failed: %s", esp_err_to_name(servo_err));
         } else if (servo.StartConsole() != ESP_OK) {
             ESP_LOGW(kTag, "servo console unavailable (UART/USB-Serial-JTAG busy?)");
+        }
+        if (head_err != ESP_OK) {
+            ESP_LOGE(kTag, "head subsystem start failed: %s", esp_err_to_name(head_err));
         }
     }
 

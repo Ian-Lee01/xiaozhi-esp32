@@ -18,6 +18,11 @@ inline constexpr gpio_num_t kMuteButton = GPIO_NUM_3;
 inline constexpr gpio_num_t kArmLeftPwm = GPIO_NUM_47;
 inline constexpr gpio_num_t kArmRightPwm = GPIO_NUM_46;
 
+// M3-B 头部 2×SCS0009（UART1 单总线，经 FE-URT-2 转接板，见 docs/08 阶段 6）
+inline constexpr gpio_num_t kScsTx = GPIO_NUM_42;
+inline constexpr gpio_num_t kScsRx = GPIO_NUM_40;
+inline constexpr int kScsBaudRate = 1000000;
+
 inline constexpr gpio_num_t kRadarRx = GPIO_NUM_41;
 inline constexpr gpio_num_t kSensorSda = GPIO_NUM_17;
 inline constexpr gpio_num_t kSensorScl = GPIO_NUM_18;

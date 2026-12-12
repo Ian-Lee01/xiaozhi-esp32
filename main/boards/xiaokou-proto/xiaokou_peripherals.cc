@@ -70,6 +70,15 @@ struct Readings {
     Apds9960Data apds{};
     Aht20Data aht{};
     TouchPads::Readings touch{};
+    face::Expression face_expression{face::Expression::Neutral};
+    float face_lid_tilt_deg{0.0f};
+};
+
+struct FaceStatus {
+    face::Expression expression{face::Expression::Neutral};
+    char expression_id[16]{"neutral"};
+    float lid_tilt_deg{0.0f};
+    face::Overlay overlay{face::Overlay::None};
 };
 
 class Peripherals {
@@ -112,6 +121,30 @@ public:
         Register("led", "test [red|green|blue|white] | off", "Test the eight WS2812B pixels",
                  &LedCommand);
         Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
+        Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
+    }
+
+    /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
+    void RequestExpression(const char* expression_id) {
+        face::Expression expression{};
+        if (!face::expression_from_id(expression_id, expression)) {
+            ESP_LOGW(kTag, "face: unknown expression '%s'", expression_id);
+            return;
+        }
+        face_request_.store(static_cast<int>(expression));
+    }
+
+    /** @brief Latest applied expression snapshot (thread-safe). */
+    FaceStatus CurrentFace() {
+        const std::lock_guard<std::mutex> lock(readings_mutex_);
+        FaceStatus status{};
+        status.expression = face_expression_;
+        std::snprintf(status.expression_id, sizeof(status.expression_id), "%s",
+                      face_expression_id_);
+        const auto& frame = face_.frame();
+        status.lid_tilt_deg = frame.eyes[0].lid_tilt_deg;
+        status.overlay = frame.overlay;
+        return status;
     }
 
 private:
@@ -178,6 +211,19 @@ private:
             face_.update((now - previous) / 1'000'000.0f);
             previous = now;
 
+            const int requested_expression = face_request_.exchange(-1);
+            if (requested_expression >= 0) {
+                const auto expression = static_cast<face::Expression>(requested_expression);
+                face_.set_expression(expression);
+                {
+                    const std::lock_guard<std::mutex> lock(readings_mutex_);
+                    face_expression_ = expression;
+                    std::snprintf(face_expression_id_, sizeof(face_expression_id_), "%s",
+                                  face::expression_id(expression));
+                }
+                ESP_LOGI(kTag, "face expression=%s", face::expression_id(expression));
+            }
+
             PollOutputs(now);
             if (calibrate_.exchange(false)) {
                 touch_.calibrate();
@@ -204,7 +250,8 @@ private:
                              radar_.received_us(),  face_frame.gaze_x,
                              face_frame.eyes[0].cx, face_frame.eyes[1].cx,
                              apds_.data(),          aht_.data(),
-                             touch_.data()};
+                             touch_.data(),         face_frame.expression,
+                             face_frame.eyes[0].lid_tilt_deg};
             }
             vTaskDelayUntil(&tick, pdMS_TO_TICKS(20));
         }
@@ -471,6 +518,30 @@ private:
         return 0;
     }
 
+    static int FaceCommand(void* context, int argc, char** argv) {
+        auto& self = *static_cast<Peripherals*>(context);
+        if (argc >= 2 && std::strcmp(argv[1], "dump") == 0) {
+            const FaceStatus status = self.CurrentFace();
+            std::printf("[face] expression=%s name=%s lid_tilt=%.1fdeg overlay=%s\n",
+                        status.expression_id, face::expression_name(status.expression),
+                        status.lid_tilt_deg, face::overlay_id(status.overlay));
+            return 0;
+        }
+        if (argc >= 2) {
+            face::Expression expression{};
+            if (!face::expression_from_id(argv[1], expression)) {
+                std::puts("usage: face dump | <neutral|happy|sad|angry|surprised|sleepy|dizzy|"
+                          "love|thinking|listening|speaking|confused>");
+                return 1;
+            }
+            self.RequestExpression(argv[1]);
+            std::printf("[face] request expression=%s\n", face::expression_id(expression));
+            return 0;
+        }
+        std::puts("usage: face dump | <expression-id>");
+        return 1;
+    }
+
     i2c_master_bus_handle_t i2c_bus_{};
     Ld2450 radar_{};
     Apds9960 apds_{};
@@ -488,6 +559,9 @@ private:
     std::atomic<bool> calibrate_{false};
     std::atomic<bool> radar_probe_{false};
     std::atomic<bool> i2c_scan_{false};
+    std::atomic<int> face_request_{-1};
+    face::Expression face_expression_{face::Expression::Neutral};
+    char face_expression_id_[16]{"neutral"};
     int64_t radar_probe_until_us_{};
     int64_t radar_bias_until_us_{};
     unsigned scan_address_{};
@@ -496,9 +570,27 @@ private:
     Readings readings_{};
 };
 
+Peripherals* g_peripherals = nullptr;
+
 }  // namespace
 
 void StartXiaokouPeripherals() {
     static Peripherals peripherals;
+    g_peripherals = &peripherals;
     peripherals.Start();
+}
+
+void XiaokouRequestFaceExpression(const char* expression_id) {
+    if (g_peripherals != nullptr && expression_id != nullptr) {
+        g_peripherals->RequestExpression(expression_id);
+    }
+}
+
+bool XiaokouGetFaceExpression(char* out, size_t capacity) {
+    if (g_peripherals == nullptr || out == nullptr || capacity == 0) {
+        return false;
+    }
+    const FaceStatus status = g_peripherals->CurrentFace();
+    std::snprintf(out, capacity, "%s", status.expression_id);
+    return true;
 }

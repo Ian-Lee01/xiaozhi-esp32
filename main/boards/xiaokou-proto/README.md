@@ -77,3 +77,36 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 雷达在前方 0.3–3 m 内优先选最近目标，靠坐标持续跟随。候选持续 400 ms 比当前目标近至少
 0.3 m 时切换。短时丢失保留视线 350 ms，随后矢量眼睛回中。无屏原型可从
 `gaze_x` 和 `eye_cx` 读取眼睛引擎的输出。
+
+## M3-B 头部 SCS0009 总线与 MCP 动作工具
+
+头部两轴为飞特 `SCS0009` 总线舵机，经 `FE-URT-2` 转接板接 UART1：`TX=GPIO42`、
+`RX=GPIO40`、1 Mbps 8N1（信号交叉 `GPIO42→RXD`、`GPIO40→TXD`；转接板电平拨 `3V3`，
+DC 5V 直供底部 `TTL-Bus`，Type-C 悬空）。`pan=ID1`、`tilt=ID2`，出厂单颗改 ID 前先写
+`0x30=0` 解锁 EPROM。协议与内存表见 `docs/飞特总线舵机资料/`。
+
+| 串口命令 | 输出或动作 |
+| --- | --- |
+| `servo head` / `servo head status` | 总线状态、两轴位置/目标/负载、保护与动作状态、NVS 标定。 |
+| `servo head scan [first] [last]` | 逐 ID PING 扫描（默认 0..12），期望 `found=2 ids=1,2`。 |
+| `servo head move <pan\|tilt> <deg> [ms]` | 单轴定位（软限位 `pan 80..220`、`tilt 105..195`，中位 150）。 |
+| `servo head pose <pan> <tilt> [ms]` | `SYNC WRITE` 双轴同动。 |
+| `servo head read [pan\|tilt\|all]` | 总线回读位置/负载/电压/温度。 |
+| `servo head torque on\|off\|damp` | 扭矩开关（`0x28`）。 |
+| `servo head cal show\|reset\|<pan\|tilt> <offset> [rev\|norev]` | NVS 零点/方向标定（立即写盘）。 |
+| `servo head guard on\|off\|status` | 被掰头卸力保护开关与统计。 |
+| `servo head simgrab <load>` | 注入模拟负载，验证“卸力 + 生气表情 + 松手恢复”链路。 |
+| `servo head bus` | 接线排障：GPIO 电平、总线统计、1M/500k × 直连/交换矩阵。 |
+| `servo head selftest` | HIL 自检：扫描/定位误差 ≤5°/重复定位/扭矩/遥测/标定/保护/动作。 |
+| `servo action nod\|shake\|wave\|stretch\|home\|stop\|status` | 动作原语（头+双臂+表情联动）。 |
+| `servo face <id>` | 切换矢量表情（`neutral/happy/sad/angry/.../confused`）。 |
+| `mcp list`、`mcp call <tool> [json]` | 本地 MCP 诊断：走与云端相同的 `McpServer::ParseMessage` 分发。 |
+
+设备端注册 8 个 `self.robot.*` MCP 工具：`look / nod / shake_head / wave / stretch / home /
+set_emotion / get_status`。回调在应用主任务执行，均为非阻塞：定位为单次总线事务，动作入队
+由 20 Hz 头部任务执行，表情通过原子请求交给外围任务修改 `FaceEngine`（无屏时串口可见
+`XiaokouPeripherals: face expression=...` 日志）。
+
+实机状态（2026-12-12）：固件编译烧录与 MCP 注册通过；SCS 总线尚未通（`servo head scan
+found=0`），需按 `docs/08-面包板接线指南.md` 阶段 6 检查供电/交叉信号/3V3 拨码，然后运行
+`python tools/hil/scs_head_hil_test.py --port COM6`。详见 `docs/14-M3-B验收记录.md`。
