@@ -6,19 +6,31 @@
 #include "xiaokou_peripherals.h"
 #include "xiaokou_robot_mcp.h"
 
+#include <driver/i2s_std.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include "xiaokou_hal_esp/head_subsystem.h"
+
+#include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_hal_esp/servo_subsystem.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
 constexpr char kTag[] = "XiaokouProto";
+// A 16-bit shift preserves the native scale. Use 12 dB of digital gain for speech.
+constexpr int kMicPcmShift = 14;
+
+// M2 验收的“首包语音到达响应”测量点：BOOT 结束录音时记录时间戳，回复的第一帧 PCM
+// 真正写入 I2S（=功放开始出声）时打印差值。该日志可直接作为 docs/06 M2 验收证据。
+std::atomic<int64_t> g_listen_stop_us{-1};
 
 class XiaokouProtoAudioCodec : public NoAudioCodecSimplex {
 public:
@@ -39,12 +51,87 @@ public:
         ESP_LOGI(kTag, "Microphone %s", muted ? "muted" : "unmuted");
     }
 
+    /** @brief 用户结束录音时打点，等待回复第一帧 PCM 写入 I2S 时打印端到端时延。 */
+    void MarkListenStop() { g_listen_stop_us.store(esp_timer_get_time()); }
+
+    /**
+     * @brief 备用输出格式自检：把 TX 临时改为 16-bit 立体声 48 kHz 并直接写 I2S。
+     *
+     * MAX98357A 最常见的兼容配置是 16-bit 立体声（BCLK=32×fs）。当默认的 32-bit
+     * 单声道双槽配置听不到声音时，用本自检排除“32-bit 帧格式未被功放识别”这一软件疑点。
+     * 结束后恢复默认槽/时钟配置，避免影响正常播放。
+     */
+    esp_err_t PlayTone16Bit(int freq_hz, int duration_ms, int volume) {
+        if (freq_hz < 100 || freq_hz > 12000 || duration_ms < 100 || duration_ms > 5000 ||
+            volume < 1 || volume > 100) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (output_enabled_) {
+            EnableOutput(false);
+        }
+
+        i2s_std_slot_config_t slot =
+            I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+        slot.slot_mask = I2S_STD_SLOT_BOTH;
+        esp_err_t err = i2s_channel_reconfig_std_slot(tx_handle_, &slot);
+        if (err == ESP_OK) {
+            const i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(kSpeakerSampleRate);
+            err = i2s_channel_reconfig_std_clock(tx_handle_, &clk);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(kTag, "tone16 reconfig failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        EnableOutput(true);
+
+        constexpr int kChunkSamples = 480;  // 10 ms @ 48 kHz
+        const double volume_factor = std::pow(volume / 100.0, 2.0) * 65536.0;
+        xk::audio::SineTone tone(kSpeakerSampleRate, freq_hz, 20000);
+        std::vector<int16_t> mono(kChunkSamples);
+        std::vector<int16_t> interleaved(kChunkSamples * 2);
+        const int frames = std::max(1, duration_ms / 10);
+        for (int frame = 0; frame < frames && err == ESP_OK; ++frame) {
+            tone.fill(mono.data(), kChunkSamples);
+            for (int i = 0; i < kChunkSamples; ++i) {
+                const auto value = static_cast<int16_t>(
+                    std::clamp(static_cast<int>(std::lround(mono[i] * volume_factor / 65536.0)),
+                               -32768, 32767));
+                interleaved[2 * i] = value;
+                interleaved[2 * i + 1] = value;
+            }
+            size_t written = 0;
+            err = i2s_channel_write(tx_handle_, interleaved.data(),
+                                    interleaved.size() * sizeof(int16_t), &written, portMAX_DELAY);
+        }
+        EnableOutput(false);
+
+        // 恢复文件默认的 32-bit 单声道双槽 48 kHz（正常播放依赖该配置）。
+        slot = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO);
+        slot.slot_mask = I2S_STD_SLOT_BOTH;
+        const i2s_std_clk_config_t restore_clk = I2S_STD_CLK_DEFAULT_CONFIG(kSpeakerSampleRate);
+        if (i2s_channel_reconfig_std_slot(tx_handle_, &slot) != ESP_OK ||
+            i2s_channel_reconfig_std_clock(tx_handle_, &restore_clk) != ESP_OK) {
+            ESP_LOGE(kTag, "tone16 restore config failed");
+        }
+        return err;
+    }
+
 private:
     std::array<std::array<int32_t, 2>, AUDIO_CODEC_DMA_FRAME_NUM> stereo_buffer_{};
     std::atomic<bool> muted_{false};
     int peak_left_ = 0;
     int peak_right_ = 0;
     int measured_samples_ = 0;
+
+    int Write(const int16_t* data, int samples) override {
+        const int64_t stop_us = g_listen_stop_us.exchange(-1);
+        if (stop_us >= 0) {
+            const int64_t now_us = esp_timer_get_time();
+            ESP_LOGI(kTag, "reply audio latency=%.1f ms (listen stop -> first PCM write)",
+                     static_cast<double>(now_us - stop_us) / 1000.0);
+        }
+        return NoAudioCodecSimplex::Write(data, samples);
+    }
 
     int Read(int16_t* dest, int samples) override {
         constexpr uint32_t kReadTimeoutMs = 200;
@@ -63,8 +150,8 @@ private:
                 peak_left_ = peak_right_ = measured_samples_ = 0;
             } else {
                 for (int i = 0; i < frames; ++i) {
-                    const int left = stereo_buffer_[i][0] >> 12;
-                    const int right = stereo_buffer_[i][1] >> 12;
+                    const int left = stereo_buffer_[i][0] >> kMicPcmShift;
+                    const int right = stereo_buffer_[i][1] >> kMicPcmShift;
                     peak_left_ = std::max(peak_left_, std::abs(left));
                     peak_right_ = std::max(peak_right_, std::abs(right));
                     // The uplink takes mono PCM. Average in 32 bits before clipping to PCM16.
@@ -88,10 +175,16 @@ private:
 class XiaokouProto : public WifiBoard {
 public:
     XiaokouProto() {
-        boot_button_.OnClick([]() {
+        boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             const auto state = app.GetDeviceState();
-            if (state != kDeviceStateStarting && state != kDeviceStateActivating) {
+            if (state == kDeviceStateIdle || state == kDeviceStateNotifying) {
+                app.StartListening();
+            } else if (state == kDeviceStateListening) {
+                GetAudioCodec()->MarkListenStop();
+                app.StopListening();
+            } else if (state == kDeviceStateWifiConfiguring || state == kDeviceStateAudioTesting ||
+                       state == kDeviceStateSpeaking) {
                 app.ToggleChatState();
             }
         });
@@ -120,9 +213,8 @@ public:
         head_config.tx_pin = kScsTx;
         head_config.rx_pin = kScsRx;
         head_config.baud_rate = kScsBaudRate;
-        head.SetExpressionSink([](const char* expression_id) {
-            XiaokouRequestFaceExpression(expression_id);
-        });
+        head.SetExpressionSink(
+            [](const char* expression_id) { XiaokouRequestFaceExpression(expression_id); });
         const esp_err_t head_err = head.Start(head_config);
         RegisterXiaokouRobotTools();
 
@@ -148,5 +240,13 @@ private:
 };
 
 }  // namespace
+
+esp_err_t XiaokouAudioTone16Bit(int freq_hz, int duration_ms, int volume) {
+    auto* codec = static_cast<XiaokouProtoAudioCodec*>(Board::GetInstance().GetAudioCodec());
+    if (codec == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return codec->PlayTone16Bit(freq_hz, duration_ms, volume);
+}
 
 DECLARE_BOARD(XiaokouProto);

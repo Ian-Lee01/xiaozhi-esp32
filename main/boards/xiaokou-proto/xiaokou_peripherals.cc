@@ -1,6 +1,11 @@
 #include "xiaokou_peripherals.h"
 
+#include "application.h"
+#include "assets/lang_config.h"
+#include "audio_codec.h"
+#include "board.h"
 #include "config.h"
+#include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_core/face/face_engine.h"
 #include "xiaokou_hal_esp/peripherals.h"
 
@@ -12,11 +17,17 @@
 #include <freertos/task.h>
 #include <led_strip.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -81,6 +92,109 @@ struct FaceStatus {
     face::Overlay overlay{face::Overlay::None};
 };
 
+// M2-A 音频链路诊断：扬声器正弦音 + 双麦声学回环。
+// `audio tone` 只发声；`audio selftest` 在发声的同时采麦克风，用 xiaokou_core 的
+// 声学回环检测（逐帧去直流 RMS + Goertzel 频率选择性）判断喇叭是否真的在响，
+// 从而无需人耳即可在台架上自动判定外放链路。
+constexpr int kToneChunkSamples = 480;  // 10 ms @ 48 kHz
+constexpr int kMicFrameSamples = 320;   // 20 ms @ 16 kHz
+constexpr int kToneAmplitude = 20000;   // PCM16 峰值，约 -4 dBFS
+constexpr int kToneDefaultHz = 1000;
+constexpr int kToneDefaultMs = 1000;
+constexpr int kToneDefaultVolume = 50;
+constexpr int kMicWarmupFrames = 10;
+
+struct ToneRequest {
+    AudioCodec* codec{};
+    int freq_hz{kToneDefaultHz};
+    int duration_ms{kToneDefaultMs};
+    int volume{kToneDefaultVolume};
+    std::atomic<bool> done{false};
+};
+
+using xk::audio::AcousticProbe;
+using xk::audio::LoopbackVerdict;
+using xk::audio::ProbeStats;
+using xk::audio::SineTone;
+
+// 采样走 AudioService::ReadAudioData，借用服务自己的输入使能与时间戳管理，
+// 避免 AudioService 的电源计时器在采集过程中把麦克风关掉。
+ProbeStats CaptureMic(AudioService& audio, int frames, int warmup_frames) {
+    AcousticProbe probe(kMicSampleRate, kMicFrameSamples);
+    std::vector<int16_t> frame(kMicFrameSamples);
+    for (int index = 0; index < frames; ++index) {
+        std::fill(frame.begin(), frame.end(), 0);
+        if (!audio.ReadAudioData(frame, kMicSampleRate, kMicFrameSamples)) {
+            break;
+        }
+        if (index < warmup_frames) {
+            continue;
+        }
+        probe.add_frame(frame.data(), static_cast<int>(frame.size()));
+    }
+    return probe.stats();
+}
+
+void PrintMicStats(const char* label, const ProbeStats& stats) {
+    std::printf(
+        "[audio] %s frames=%d dc=%.1f rms=%.1f rms_max=%.1f peak=%.1f "
+        "mags50_100_500_623_831_1k_2k_4k=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f\n",
+        label, stats.frames, stats.dc, stats.rms, stats.rms_max, stats.peak, stats.band_mag(50),
+        stats.band_mag(100), stats.band_mag(500), stats.band_mag(623), stats.band_mag(831),
+        stats.band_mag(1000), stats.band_mag(2000), stats.band_mag(4000));
+}
+
+void ToneTask(void* arg) {
+    auto* request = static_cast<ToneRequest*>(arg);
+    AudioCodec* codec = request->codec;
+    const int previous_volume = codec->output_volume();
+    codec->SetOutputVolume(std::clamp(request->volume, 1, 100));
+    codec->EnableOutput(true);
+
+    std::vector<int16_t> chunk(kToneChunkSamples);
+    SineTone tone(kSpeakerSampleRate, request->freq_hz, kToneAmplitude);
+    const int frames = std::max(1, request->duration_ms / 10);
+    for (int frame = 0; frame < frames; ++frame) {
+        tone.fill(chunk.data(), kToneChunkSamples);
+        codec->OutputData(chunk);
+    }
+
+    codec->SetOutputVolume(previous_volume);
+    codec->EnableOutput(false);
+    request->done.store(true);
+    vTaskDelete(nullptr);
+}
+
+esp_err_t StartTone(AudioCodec* codec, int freq_hz, int duration_ms, int volume,
+                    ToneRequest** request_out) {
+    auto* request = new ToneRequest{codec, freq_hz, duration_ms, volume, {}};
+    if (xTaskCreate(&ToneTask, "xk_audio_tone", 4096, request, 5, nullptr) != pdPASS) {
+        delete request;
+        return ESP_ERR_NO_MEM;
+    }
+    *request_out = request;
+    return ESP_OK;
+}
+
+void WaitTone(ToneRequest* request) {
+    while (!request->done.load()) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    delete request;
+}
+
+// AudioService 的电源计时器在输入/输出都关闭后才会自行停止。先静默一小会儿，
+// 避免它在测试中途把 codec 的输入或输出关掉（直接操作 codec 不会刷新它的时间戳）。
+void QuiesceAudioPowerTimer(AudioCodec* codec) {
+    if (codec->input_enabled()) {
+        codec->EnableInput(false);
+    }
+    if (codec->output_enabled()) {
+        codec->EnableOutput(false);
+    }
+    vTaskDelay(pdMS_TO_TICKS(1600));
+}
+
 class Peripherals {
 public:
     void Start() {
@@ -122,6 +236,9 @@ public:
                  &LedCommand);
         Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
         Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
+        Register("audio", "status | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
+                 "Inspect the audio path and verify speaker output with the microphones",
+                 &AudioCommand);
     }
 
     /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
@@ -245,12 +362,18 @@ private:
             {
                 const std::lock_guard<std::mutex> lock(readings_mutex_);
                 const auto& face_frame = face_.frame();
-                readings_ = {radar_.report(),       track,
-                             radar_.rx_bytes(),     radar_.framing_errors(),
-                             radar_.received_us(),  face_frame.gaze_x,
-                             face_frame.eyes[0].cx, face_frame.eyes[1].cx,
-                             apds_.data(),          aht_.data(),
-                             touch_.data(),         face_frame.expression,
+                readings_ = {radar_.report(),
+                             track,
+                             radar_.rx_bytes(),
+                             radar_.framing_errors(),
+                             radar_.received_us(),
+                             face_frame.gaze_x,
+                             face_frame.eyes[0].cx,
+                             face_frame.eyes[1].cx,
+                             apds_.data(),
+                             aht_.data(),
+                             touch_.data(),
+                             face_frame.expression,
                              face_frame.eyes[0].lid_tilt_deg};
             }
             vTaskDelayUntil(&tick, pdMS_TO_TICKS(20));
@@ -530,8 +653,9 @@ private:
         if (argc >= 2) {
             face::Expression expression{};
             if (!face::expression_from_id(argv[1], expression)) {
-                std::puts("usage: face dump | <neutral|happy|sad|angry|surprised|sleepy|dizzy|"
-                          "love|thinking|listening|speaking|confused>");
+                std::puts(
+                    "usage: face dump | <neutral|happy|sad|angry|surprised|sleepy|dizzy|"
+                    "love|thinking|listening|speaking|confused>");
                 return 1;
             }
             self.RequestExpression(argv[1]);
@@ -539,6 +663,160 @@ private:
             return 0;
         }
         std::puts("usage: face dump | <expression-id>");
+        return 1;
+    }
+
+    static void WaitPlaybackIdle(AudioService& audio, int timeout_ms) {
+        const int steps = timeout_ms / 100;
+        for (int step = 0; step < steps && !audio.IsPlaybackIdle(); ++step) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+
+    static int RunAudioSelfTest(AudioCodec* codec, int freq_hz, int volume) {
+        constexpr int kBaselineMs = 800;
+        constexpr int kChimeMs = 3000;
+        constexpr int kToneMs = 1500;
+        if (freq_hz < 100 || freq_hz > 8000 || volume < 1 || volume > 100) {
+            std::puts("usage: audio selftest [100-8000 Hz] [1-100 volume]");
+            return 1;
+        }
+        const DeviceState state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateIdle && state != kDeviceStateWifiConfiguring) {
+            std::printf("[audio] selftest needs an idle device, current state=%d\n",
+                        static_cast<int>(state));
+            return 1;
+        }
+        auto& audio = Application::GetInstance().GetAudioService();
+        std::printf(
+            "[audio] selftest begin freq_hz=%d volume=%d amplitude=%d baseline_ms=%d chime_ms=%d "
+            "tone_ms=%d\n",
+            freq_hz, volume, kToneAmplitude, kBaselineMs, kChimeMs, kToneMs);
+
+        // 等上一次提示音播完，避免把它的声音算进静音基线。
+        WaitPlaybackIdle(audio, 15000);
+        const ProbeStats baseline = CaptureMic(audio, kBaselineMs / 20, kMicWarmupFrames);
+        PrintMicStats("baseline", baseline);
+
+        // 阶段 1：走 AudioService 的本地提示音播放链路（解码→重采样→I2S→功放）。
+        audio.PlaySound(Lang::Sounds::OGG_SUCCESS);
+        const ProbeStats chime = CaptureMic(audio, kChimeMs / 20, 0);
+        PrintMicStats("chime", chime);
+
+        // 阶段 2：绕过解码，直接向 I2S 写正弦，用频率选择性做交叉验证。
+        WaitPlaybackIdle(audio, 15000);
+        ToneRequest* request = nullptr;
+        if (StartTone(codec, freq_hz, kToneMs, volume, &request) != ESP_OK) {
+            std::puts("[audio] tone task could not start");
+            return 1;
+        }
+        const ProbeStats tone = CaptureMic(audio, kToneMs / 20, 2);
+        WaitTone(request);
+        PrintMicStats("tone", tone);
+
+        const LoopbackVerdict verdict =
+            xk::audio::evaluate_loopback(baseline, chime, tone, freq_hz);
+        std::printf("[audio] chime_detected=%d tone_detected=%d snr_db=%.1f chime_mag=%.2f\n",
+                    verdict.chime_detected, verdict.tone_detected, verdict.snr_db,
+                    verdict.chime_mag);
+        std::printf("[audio] selftest RESULT=%s snr_db=%.1f tone_mag=%.2f alt_mag=%.2f\n",
+                    verdict.passed ? "PASS" : "FAIL", verdict.snr_db, verdict.tone_mag,
+                    verdict.alt_mag);
+        return verdict.passed ? 0 : 1;
+    }
+
+    static int AudioCommand(void* context, int argc, char** argv) {
+        (void)context;
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        if (codec == nullptr) {
+            std::puts("[audio] codec unavailable");
+            return 1;
+        }
+        if (IsCommand(argc, argv, "status")) {
+            std::printf(
+                "[audio] input=%dHz output=%dHz in_channels=%d volume=%d input_enabled=%d "
+                "output_enabled=%d state=%d\n",
+                codec->input_sample_rate(), codec->output_sample_rate(), codec->input_channels(),
+                codec->output_volume(), codec->input_enabled(), codec->output_enabled(),
+                static_cast<int>(Application::GetInstance().GetDeviceState()));
+            return 0;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "play") == 0) {
+            const char* name = argc >= 3 ? argv[2] : "success";
+            std::string_view sound;
+            if (std::strcmp(name, "success") == 0) {
+                sound = Lang::Sounds::OGG_SUCCESS;
+            } else if (std::strcmp(name, "popup") == 0) {
+                sound = Lang::Sounds::OGG_POPUP;
+            } else if (std::strcmp(name, "welcome") == 0) {
+                sound = Lang::Sounds::OGG_WELCOME;
+            } else if (std::strcmp(name, "exclamation") == 0) {
+                sound = Lang::Sounds::OGG_EXCLAMATION;
+            } else if (std::strcmp(name, "wificonfig") == 0) {
+                sound = Lang::Sounds::OGG_WIFICONFIG;
+            } else {
+                std::puts("usage: audio play [success|popup|welcome|exclamation|wificonfig]");
+                return 1;
+            }
+            Application::GetInstance().GetAudioService().PlaySound(sound);
+            std::printf("[audio] play %s bytes=%u\n", name, static_cast<unsigned>(sound.size()));
+            return 0;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "mic") == 0) {
+            const int duration_ms = argc >= 3 ? std::atoi(argv[2]) : 1000;
+            if (duration_ms < 100 || duration_ms > 5000) {
+                std::puts("usage: audio mic [100-5000 ms]");
+                return 1;
+            }
+            auto& audio = Application::GetInstance().GetAudioService();
+            const ProbeStats stats = CaptureMic(audio, duration_ms / 20, kMicWarmupFrames);
+            PrintMicStats("mic", stats);
+            return stats.frames > 0 ? 0 : 1;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "tone") == 0) {
+            const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
+            const int duration_ms = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultMs;
+            const int volume = argc >= 5 ? std::atoi(argv[4]) : kToneDefaultVolume;
+            if (freq_hz < 100 || freq_hz > 10000 || duration_ms < 100 || duration_ms > 5000 ||
+                volume < 1 || volume > 100) {
+                std::puts("usage: audio tone [100-10000 Hz] [100-5000 ms] [1-100 volume]");
+                return 1;
+            }
+            ToneRequest* request = nullptr;
+            QuiesceAudioPowerTimer(codec);
+            if (StartTone(codec, freq_hz, duration_ms, volume, &request) != ESP_OK) {
+                std::puts("[audio] tone task could not start");
+                return 1;
+            }
+            std::printf("[audio] tone start freq_hz=%d duration_ms=%d volume=%d amplitude=%d\n",
+                        freq_hz, duration_ms, volume, kToneAmplitude);
+            WaitTone(request);
+            std::printf("[audio] tone done freq_hz=%d duration_ms=%d\n", freq_hz, duration_ms);
+            return 0;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "tone16") == 0) {
+            const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
+            const int duration_ms = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultMs;
+            const int volume = argc >= 5 ? std::atoi(argv[4]) : kToneDefaultVolume;
+            if (freq_hz < 100 || freq_hz > 12000 || duration_ms < 100 || duration_ms > 5000 ||
+                volume < 1 || volume > 100) {
+                std::puts("usage: audio tone16 [100-12000 Hz] [100-5000 ms] [1-100 volume]");
+                return 1;
+            }
+            QuiesceAudioPowerTimer(codec);
+            const esp_err_t err = XiaokouAudioTone16Bit(freq_hz, duration_ms, volume);
+            std::printf("[audio] tone16 %s freq_hz=%d duration_ms=%d volume=%d\n",
+                        esp_err_to_name(err), freq_hz, duration_ms, volume);
+            return err == ESP_OK ? 0 : 1;
+        }
+        if (argc >= 2 && std::strcmp(argv[1], "selftest") == 0) {
+            const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
+            const int volume = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultVolume;
+            return RunAudioSelfTest(codec, freq_hz, volume);
+        }
+        std::puts(
+            "usage: audio status | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
+            "tone16 [Hz] [ms] [volume] | selftest [Hz] [volume]");
         return 1;
     }
 
