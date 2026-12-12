@@ -103,6 +103,7 @@ public:
      * Sends MAIN_EVENT_START_LISTENING to be handled in Run()
      */
     void StartListening();
+    void StartListeningAutomatically();
 
     /**
      * Stop listening (event-based, thread-safe)

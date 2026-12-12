@@ -1,8 +1,20 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 
 #include <esp_err.h>
+
+#include "xiaokou_core/audio/doa.h"
+
+struct XiaokouStereoFrame {
+    std::array<int16_t, xk::audio::DoaEstimator::kFrames> left;
+    std::array<int16_t, xk::audio::DoaEstimator::kFrames> right;
+    int64_t captured_us{};
+};
+
+void XiaokouSubmitStereo(const XiaokouStereoFrame& frame);
+void XiaokouClearDoa();
 
 // Start the board's sensor task and register commands on the shared console.
 void StartXiaokouPeripherals();

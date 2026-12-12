@@ -27,6 +27,7 @@ inline constexpr int kScsBaudRate = 1000000;
 inline constexpr gpio_num_t kRadarRx = GPIO_NUM_41;
 inline constexpr gpio_num_t kSensorSda = GPIO_NUM_17;
 inline constexpr gpio_num_t kSensorScl = GPIO_NUM_18;
+inline constexpr gpio_num_t kImuInt = GPIO_NUM_39;
 inline constexpr gpio_num_t kTouchHead = GPIO_NUM_1;
 inline constexpr gpio_num_t kTouchBack = GPIO_NUM_2;
 inline constexpr gpio_num_t kTouchChin = GPIO_NUM_14;

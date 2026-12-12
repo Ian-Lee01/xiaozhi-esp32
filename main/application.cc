@@ -813,6 +813,14 @@ void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVEN
 
 void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
 
+void Application::StartListeningAutomatically() {
+    Schedule([this]() {
+        if (GetDeviceState() == kDeviceStateIdle) {
+            HandleToggleChatEvent();
+        }
+    });
+}
+
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
 void Application::HandleToggleChatEvent() {
@@ -1032,6 +1040,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    audio_service_.EnableIdleInput(new_state == kDeviceStateIdle);
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.

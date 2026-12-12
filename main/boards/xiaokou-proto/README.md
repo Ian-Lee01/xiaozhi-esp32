@@ -113,6 +113,22 @@ set_emotion / get_status`。回调在应用主任务执行，均为非阻塞：�
 双轴定位误差 ≤0.4°、`servo head selftest` 10/10、`tools/hil/scs_head_hil_test.py` **36/36**。
 剩余“头部装配后真实手掰”与“联网后云端语音”两项现场验收，详见 `docs/14-M3-B验收记录.md`。
 
+## M4-B 敲桌唤醒与感知融合
+
+BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `INT1` 接到 `GPIO39`，平放并固定在底座。启动时加载 Bosch Legacy 配置，`imu dump` 显示 `online=1 id=0x24 init=0x01` 后可用 `imu irq` 实测中断线。敲桌会睁眼、亮灯，并在待命时开启聆听。
+
+| 串口命令 | 用途 |
+| --- | --- |
+| `imu dump` | 六轴读数、姿态、敲击和 GPIO39 中断计数 |
+| `imu irq` | 临时映射数据就绪中断以验证实体接线 |
+| `imu sensitivity 0..15` | 调整当前敲击阈值，缺省 2 |
+| `imu wake on\|off` | 切换敲桌进入语音聆听 |
+| `radar dump`、`radar track on\|off` | 查看眼头跟随数据和切换自主头部跟随 |
+| `audio doa` | 双麦方向、时延、置信度和帧数 |
+| `event knock\|picked_up\|shaken\|fallen` | 注入本地反射 |
+
+眼睛目标领先舵机约 200 ms。头部手动动作、扭矩与保护优先。有效的雷达目标优先于声音粗定位。台架验收记录在主仓库的 `docs/15-M4-B验收记录.md`。
+
 ## M2-A 音频链路诊断
 
 | 串口命令 | 输出或动作 |

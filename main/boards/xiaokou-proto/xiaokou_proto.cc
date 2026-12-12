@@ -48,11 +48,15 @@ public:
     void ToggleMute() {
         const bool muted = !muted_.load();
         muted_.store(muted);
+        if (muted) {
+            XiaokouClearDoa();
+        }
         ESP_LOGI(kTag, "Microphone %s", muted ? "muted" : "unmuted");
     }
 
     /** @brief 用户结束录音时打点，等待回复第一帧 PCM 写入 I2S 时打印端到端时延。 */
     void MarkListenStop() { g_listen_stop_us.store(esp_timer_get_time()); }
+    bool WantsIdleInput() const override { return true; }
 
     /**
      * @brief 备用输出格式自检：把 TX 临时改为 16-bit 立体声 48 kHz 并直接写 I2S。
@@ -122,8 +126,13 @@ private:
     int peak_left_ = 0;
     int peak_right_ = 0;
     int measured_samples_ = 0;
+    XiaokouStereoFrame doa_frame_{};
+    size_t doa_frames_ = 0;
+    int64_t last_doa_us_ = 0;
+    std::atomic<int64_t> speaker_us_{0};
 
     int Write(const int16_t* data, int samples) override {
+        speaker_us_.store(esp_timer_get_time());
         const int64_t stop_us = g_listen_stop_us.exchange(-1);
         if (stop_us >= 0) {
             const int64_t now_us = esp_timer_get_time();
@@ -135,6 +144,18 @@ private:
 
     int Read(int16_t* dest, int samples) override {
         constexpr uint32_t kReadTimeoutMs = 200;
+        const auto state = Application::GetInstance().GetDeviceState();
+        const int64_t now = esp_timer_get_time();
+        const bool muted = muted_.load();
+        const bool doa_allowed = !muted && now - speaker_us_.load() > 300'000 &&
+                                 (state == kDeviceStateIdle || state == kDeviceStateListening);
+        if (!doa_allowed) {
+            if (last_doa_us_ != 0) {
+                XiaokouClearDoa();
+            }
+            doa_frames_ = 0;
+            last_doa_us_ = 0;
+        }
         for (int offset = 0; offset < samples;) {
             const int frames = std::min(samples - offset, AUDIO_CODEC_DMA_FRAME_NUM);
             const size_t requested = frames * sizeof(stereo_buffer_[0]);
@@ -145,7 +166,7 @@ private:
                 return 0;
             }
 
-            if (muted_.load()) {
+            if (muted) {
                 std::fill_n(dest + offset, frames, 0);
                 peak_left_ = peak_right_ = measured_samples_ = 0;
             } else {
@@ -154,21 +175,39 @@ private:
                     const int right = stereo_buffer_[i][1] >> kMicPcmShift;
                     peak_left_ = std::max(peak_left_, std::abs(left));
                     peak_right_ = std::max(peak_right_, std::abs(right));
+                    if (doa_allowed && now - last_doa_us_ >= 64'000) {
+                        CaptureStereo(left, right, now);
+                    }
                     // The uplink takes mono PCM. Average in 32 bits before clipping to PCM16.
                     dest[offset + i] = static_cast<int16_t>(
                         std::clamp((left + right) / 2, int{INT16_MIN}, int{INT16_MAX}));
                 }
                 measured_samples_ += frames;
                 if (measured_samples_ >= kMicSampleRate) {
-                    ESP_LOGI(kTag, "INMP441 peak L=%d R=%d (PCM16)",
-                             std::min(peak_left_, int{INT16_MAX}),
-                             std::min(peak_right_, int{INT16_MAX}));
+                    if (state != kDeviceStateIdle) {
+                        ESP_LOGI(kTag, "INMP441 peak L=%d R=%d (PCM16)",
+                                 std::min(peak_left_, int{INT16_MAX}),
+                                 std::min(peak_right_, int{INT16_MAX}));
+                    }
                     peak_left_ = peak_right_ = measured_samples_ = 0;
                 }
             }
             offset += frames;
         }
         return samples;
+    }
+
+    void CaptureStereo(int left, int right, int64_t now) {
+        doa_frame_.left[doa_frames_] =
+            static_cast<int16_t>(std::clamp(left, int{INT16_MIN}, int{INT16_MAX}));
+        doa_frame_.right[doa_frames_] =
+            static_cast<int16_t>(std::clamp(right, int{INT16_MIN}, int{INT16_MAX}));
+        if (++doa_frames_ == doa_frame_.left.size()) {
+            doa_frame_.captured_us = now;
+            XiaokouSubmitStereo(doa_frame_);
+            last_doa_us_ = now;
+            doa_frames_ = 0;
+        }
     }
 };
 
@@ -205,7 +244,6 @@ public:
         servo_config.arm_left_pin = kArmLeftPwm;
         servo_config.arm_right_pin = kArmRightPwm;
         const esp_err_t servo_err = servo.Start(servo_config);
-        StartXiaokouPeripherals();
 
         // M3-B：头部 2×SCS0009 总线舵机、动作原语、被掰头保护与 self.robot.* MCP 工具。
         auto& head = xk::hal::esp::HeadSubsystem::Instance();
@@ -216,6 +254,7 @@ public:
         head.SetExpressionSink(
             [](const char* expression_id) { XiaokouRequestFaceExpression(expression_id); });
         const esp_err_t head_err = head.Start(head_config);
+        StartXiaokouPeripherals();
         RegisterXiaokouRobotTools();
 
         if (servo_err != ESP_OK) {

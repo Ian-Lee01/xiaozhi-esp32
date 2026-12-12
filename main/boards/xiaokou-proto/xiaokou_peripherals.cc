@@ -7,6 +7,9 @@
 #include "config.h"
 #include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_core/face/face_engine.h"
+#include "xiaokou_core/sensors/attention.h"
+#include "xiaokou_hal_esp/bmi270.h"
+#include "xiaokou_hal_esp/head_subsystem.h"
 #include "xiaokou_hal_esp/peripherals.h"
 
 #include <driver/ledc.h>
@@ -14,6 +17,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <led_strip.h>
 
@@ -44,9 +48,25 @@ constexpr unsigned kVibeDuty = 180;  // 8-bit PWM
 constexpr ledc_channel_t kVibeChannel = LEDC_CHANNEL_2;
 constexpr ledc_timer_t kVibeTimer = LEDC_TIMER_1;
 constexpr const char* kTouchNames[] = {"head", "back", "chin"};
+constexpr int64_t kKnockCooldownUs = 1'500'000;
+constexpr int64_t kDoaHoldUs = 650'000;
 
 enum class LedTest { None, Off, Red, Green, Blue, White };
 enum class VibeTest { None, Off, Pulse };
+
+const char* AttentionName(sensors::AttentionSource source) {
+    switch (source) {
+        case sensors::AttentionSource::Radar:
+            return "radar";
+        case sensors::AttentionSource::Voice:
+            return "voice";
+        case sensors::AttentionSource::Knock:
+            return "knock";
+        case sensors::AttentionSource::None:
+            return "none";
+    }
+    return "none";
+}
 
 const char* GestureName(GestureDir direction) {
     switch (direction) {
@@ -83,6 +103,17 @@ struct Readings {
     TouchPads::Readings touch{};
     face::Expression face_expression{face::Expression::Neutral};
     float face_lid_tilt_deg{0.0f};
+    face::Overlay face_overlay{face::Overlay::None};
+    Bmi270Data imu{};
+    HeadTrackingState head{};
+    sensors::AttentionSource attention_source{};
+    float eye_yaw_deg{};
+    uint32_t knocks{};
+    uint32_t blocked_knocks{};
+    xk::audio::DoaEstimate doa{};
+    int64_t doa_us{};
+    uint32_t doa_frames{};
+    uint32_t doa_valid{};
 };
 
 struct FaceStatus {
@@ -116,6 +147,21 @@ using xk::audio::AcousticProbe;
 using xk::audio::LoopbackVerdict;
 using xk::audio::ProbeStats;
 using xk::audio::SineTone;
+
+class PauseIdleAudioInput {
+public:
+    explicit PauseIdleAudioInput(AudioService& audio)
+        : audio_(audio), resume_(audio_.EnableIdleInput(false, true)) {}
+    ~PauseIdleAudioInput() {
+        if (resume_) {
+            audio_.EnableIdleInput(true);
+        }
+    }
+
+private:
+    AudioService& audio_;
+    bool resume_;
+};
 
 // 采样走 AudioService::ReadAudioData，借用服务自己的输入使能与时间戳管理，
 // 避免 AudioService 的电源计时器在采集过程中把麦克风关掉。
@@ -198,6 +244,74 @@ void QuiesceAudioPowerTimer(AudioCodec* codec) {
 class Peripherals {
 public:
     void Start() {
+        stereo_queue_ = xQueueCreate(1, sizeof(XiaokouStereoFrame));
+        if (stereo_queue_ == nullptr) {
+            ReportInit("DOA queue", ESP_ERR_NO_MEM);
+        }
+        // Allocate peripheral interrupts on core 1, leaving core 0 inputs for Wi-Fi/TLS.
+        if (xTaskCreatePinnedToCore(&Task, "xk_sensors", 6144, this, 4, nullptr, 1) != pdPASS) {
+            ESP_LOGE(kTag, "sensor task could not be created");
+            return;
+        }
+
+        Register("radar", "dump | probe | track on|off", "LD2450 and eye/head tracking",
+                 &RadarCommand);
+        Register("imu", "dump | irq | sensitivity N | wake on|off", "BMI270 sample and INT1",
+                 &ImuCommand);
+        Register("event", "knock | picked_up | shaken | fallen",
+                 "Exercise the local reflex from the console", &EventCommand);
+        Register("i2c", "scan", "Scan the prototype I2C bus", &I2cCommand);
+        Register("sensors", "dump", "APDS-9960, AHT20 and touch readings", &SensorsCommand);
+        Register("touch", "dump | calibrate", "Read or calibrate the three touch pads",
+                 &TouchCommand);
+        Register("led", "test [red|green|blue|white] | off", "Test the eight WS2812B pixels",
+                 &LedCommand);
+        Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
+        Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
+        Register("audio", "status | doa | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
+                 "Inspect the audio path and verify speaker output with the microphones",
+                 &AudioCommand);
+    }
+
+    void SubmitStereo(const XiaokouStereoFrame& frame) {
+        if (stereo_queue_ != nullptr) {
+            xQueueOverwrite(stereo_queue_, &frame);
+        }
+    }
+
+    void ClearDoa() {
+        if (stereo_queue_ != nullptr) {
+            xQueueReset(stereo_queue_);
+        }
+        clear_doa_.store(true);
+    }
+
+    /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
+    void RequestExpression(const char* expression_id) {
+        face::Expression expression{};
+        if (!face::expression_from_id(expression_id, expression)) {
+            ESP_LOGW(kTag, "face: unknown expression '%s'", expression_id);
+            return;
+        }
+        face_request_.store(static_cast<int>(expression));
+    }
+
+    /** @brief Latest applied expression snapshot (thread-safe). */
+    FaceStatus CurrentFace() {
+        const auto data = Snapshot();
+        FaceStatus status{};
+        status.expression = data.face_expression;
+        std::snprintf(status.expression_id, sizeof(status.expression_id), "%s",
+                      face::expression_id(data.face_expression));
+        status.lid_tilt_deg = data.face_lid_tilt_deg;
+        status.overlay = data.face_overlay;
+        return status;
+    }
+
+private:
+    using Command = int (*)(void*, int, char**);
+
+    void InitHardware() {
         const esp_err_t radar_err = radar_.start(UART_NUM_2, kRadarRx);
         ReportInit("LD2450 UART2", radar_err);
         radar_ready_ = radar_err == ESP_OK;
@@ -221,51 +335,8 @@ public:
         const esp_err_t vibe_err = InitVibe();
         ReportInit("vibration", vibe_err);
         vibe_ready_ = vibe_err == ESP_OK;
-        if (xTaskCreatePinnedToCore(&Task, "xk_sensors", 5120, this, 4, nullptr, 0) != pdPASS) {
-            ESP_LOGE(kTag, "sensor task could not be created");
-            return;
-        }
-
-        Register("radar", "dump | probe", "LD2450 slots, eye tracking and UART signal",
-                 &RadarCommand);
-        Register("i2c", "scan", "Scan the prototype I2C bus", &I2cCommand);
-        Register("sensors", "dump", "APDS-9960, AHT20 and touch readings", &SensorsCommand);
-        Register("touch", "dump | calibrate", "Read or calibrate the three touch pads",
-                 &TouchCommand);
-        Register("led", "test [red|green|blue|white] | off", "Test the eight WS2812B pixels",
-                 &LedCommand);
-        Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
-        Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
-        Register("audio", "status | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
-                 "Inspect the audio path and verify speaker output with the microphones",
-                 &AudioCommand);
+        hardware_ready_.store(true);
     }
-
-    /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
-    void RequestExpression(const char* expression_id) {
-        face::Expression expression{};
-        if (!face::expression_from_id(expression_id, expression)) {
-            ESP_LOGW(kTag, "face: unknown expression '%s'", expression_id);
-            return;
-        }
-        face_request_.store(static_cast<int>(expression));
-    }
-
-    /** @brief Latest applied expression snapshot (thread-safe). */
-    FaceStatus CurrentFace() {
-        const std::lock_guard<std::mutex> lock(readings_mutex_);
-        FaceStatus status{};
-        status.expression = face_expression_;
-        std::snprintf(status.expression_id, sizeof(status.expression_id), "%s",
-                      face_expression_id_);
-        const auto& frame = face_.frame();
-        status.lid_tilt_deg = frame.eyes[0].lid_tilt_deg;
-        status.overlay = frame.overlay;
-        return status;
-    }
-
-private:
-    using Command = int (*)(void*, int, char**);
 
     void Register(const char* name, const char* hint, const char* help, Command callback) {
         esp_console_cmd_t cmd{};
@@ -311,11 +382,19 @@ private:
     static void Task(void* arg) { static_cast<Peripherals*>(arg)->PollLoop(); }
 
     void PollLoop() {
+        InitHardware();
         TickType_t tick = xTaskGetTickCount();
         int64_t previous = esp_timer_get_time();
         while (true) {
             const int64_t now = esp_timer_get_time();
             const auto now_ms = static_cast<uint32_t>(now / 1000);
+            PollOutputs(now);
+            PollTouch();
+            PollImu(now);
+            const int queued_event = reflex_request_.exchange(-1);
+            if (queued_event >= 0) {
+                ApplyImuEvent({static_cast<ImuPosture>(queued_event), 1.0f, now}, true);
+            }
             RadarFrame frame;
             PollRadarProbe(now);
             if (radar_bias_until_us_ == 0) {
@@ -324,33 +403,21 @@ private:
                 }
             }
             const auto track = tracker_.track(now_ms);
-            face_.set_gaze(track.gaze_x, 0.0f);
-            face_.update((now - previous) / 1'000'000.0f);
-            previous = now;
+            const int64_t attention_us = esp_timer_get_time();
+            PollAttention(track, static_cast<uint32_t>(attention_us / 1000), attention_us);
 
             const int requested_expression = face_request_.exchange(-1);
             if (requested_expression >= 0) {
                 const auto expression = static_cast<face::Expression>(requested_expression);
                 face_.set_expression(expression);
-                {
-                    const std::lock_guard<std::mutex> lock(readings_mutex_);
-                    face_expression_ = expression;
-                    std::snprintf(face_expression_id_, sizeof(face_expression_id_), "%s",
-                                  face::expression_id(expression));
-                }
+                reflex_until_us_ = 0;
                 ESP_LOGI(kTag, "face expression=%s", face::expression_id(expression));
+            } else if (reflex_until_us_ != 0 && now >= reflex_until_us_) {
+                reflex_until_us_ = 0;
+                face_.set_expression(face::Expression::Neutral);
             }
-
-            PollOutputs(now);
-            if (calibrate_.exchange(false)) {
-                touch_.calibrate();
-            }
-            touch_.poll();
-            TouchEvent event;
-            while (touch_.poll_event(event)) {
-                ESP_LOGI(kTag, "touch %s %s", kTouchNames[static_cast<int>(event.zone)],
-                         event.action == TouchAction::Down ? "down" : "up");
-            }
+            face_.update((attention_us - previous) / 1'000'000.0f);
+            previous = attention_us;
 
             GestureState gesture;
             if (apds_.poll(gesture) && gesture.direction != GestureDir::None) {
@@ -358,6 +425,7 @@ private:
             }
             aht_.poll();
             PollI2cScan();
+            PollDoa();
 
             {
                 const std::lock_guard<std::mutex> lock(readings_mutex_);
@@ -374,10 +442,183 @@ private:
                              aht_.data(),
                              touch_.data(),
                              face_frame.expression,
-                             face_frame.eyes[0].lid_tilt_deg};
+                             face_frame.eyes[0].lid_tilt_deg,
+                             face_frame.overlay,
+                             imu_.data(),
+                             head_tracking_,
+                             attention_.source,
+                             attention_.eyes.yaw_deg,
+                             knocks_,
+                             blocked_knocks_,
+                             doa_,
+                             doa_us_,
+                             doa_frames_,
+                             doa_valid_};
             }
-            vTaskDelayUntil(&tick, pdMS_TO_TICKS(20));
+            // Avoid a burst of catch-up polls after sensor initialization or a CLI probe.
+            if (xTaskGetTickCount() - tick > pdMS_TO_TICKS(20)) {
+                tick = xTaskGetTickCount();
+            }
+            vTaskDelayUntil(&tick, pdMS_TO_TICKS(10));
         }
+    }
+
+    void PollTouch() {
+        if (calibrate_.exchange(false)) {
+            touch_.calibrate();
+        }
+        touch_.poll();
+        TouchEvent event;
+        while (touch_.poll_event(event)) {
+            const char* name = kTouchNames[static_cast<int>(event.zone)];
+            ESP_LOGI(kTag, "touch %s %s", name, event.action == TouchAction::Down ? "down" : "up");
+            if (event.action == TouchAction::Down) {
+                constexpr face::Expression expressions[]{
+                    face::Expression::Happy, face::Expression::Angry, face::Expression::Love};
+                const auto expression = expressions[static_cast<int>(event.zone)];
+                touch_until_us_ = esp_timer_get_time() + 280'000;
+                ApplyReflex(expression,
+                            event.zone == TouchZone::Back ? LedTest::Red : LedTest::Green);
+                std::printf("[fusion] event=touch_%s source=touch latency_ms=%.1f face=%s\n", name,
+                            (esp_timer_get_time() - event.occurred_us) / 1000.0,
+                            face::expression_id(expression));
+            }
+        }
+    }
+
+    void PollImu(int64_t now) {
+        const int sensitivity = tap_sensitivity_request_.exchange(-1);
+        if (sensitivity >= 0) {
+            tap_sensitivity_ = static_cast<uint8_t>(sensitivity);
+            const esp_err_t err = imu_.set_tap_sensitivity(tap_sensitivity_);
+            std::printf("[imu] sensitivity=%d result=%s\n", sensitivity, esp_err_to_name(err));
+        }
+        if (i2c_bus_ != nullptr && !imu_.data().online && now >= imu_retry_us_) {
+            imu_retry_us_ = now + 3'000'000;
+            const esp_err_t err = imu_.start(i2c_bus_, kImuInt, tap_sensitivity_);
+            if (err == ESP_OK) {
+                ESP_LOGI(kTag, "BMI270 Legacy addr=0x%02x INT1=GPIO%d", imu_.data().address,
+                         kImuInt);
+            } else if (err != ESP_ERR_NOT_FOUND) {
+                ReportInit("BMI270", err);
+            }
+        }
+        if (imu_probe_.exchange(false)) {
+            uint32_t edges = 0;
+            const esp_err_t err = imu_.probe_irq(edges);
+            std::printf("[imu] irq_probe edges=%" PRIu32 " result=%s\n", edges,
+                        esp_err_to_name(err));
+        }
+        imu_.update();
+        ImuEvent event;
+        while (imu_.poll_event(event)) {
+            ApplyImuEvent(event, false);
+        }
+    }
+
+    void ApplyReflex(face::Expression expression, LedTest color) {
+        const int64_t now = esp_timer_get_time();
+        face_.set_expression(expression);
+        reflex_until_us_ = now + 1'150'000;
+        if (strip_ != nullptr && now >= led_until_us_ && SetPixels(color) == ESP_OK) {
+            led_until_us_ = now + 250'000;
+        }
+    }
+
+    void ApplyImuEvent(const ImuEvent& event, bool injected) {
+        const int64_t now = esp_timer_get_time();
+        face::Expression expression;
+        LedTest color;
+        bool listen = false;
+        switch (event.posture) {
+            case ImuPosture::Knock:
+                if (!injected) {
+                    const bool cooldown = now < next_knock_us_;
+                    const bool touch = now < touch_until_us_;
+                    const bool vibration = now < vibe_quiet_until_us_;
+                    if (cooldown || touch || vibration) {
+                        ++blocked_knocks_;
+                        std::printf("[imu] knock_suppressed cooldown=%d touch=%d vibration=%d\n",
+                                    cooldown, touch, vibration);
+                        return;
+                    }
+                    next_knock_us_ = now + kKnockCooldownUs;
+                    ++knocks_;
+                    listen = imu_wake_.load() &&
+                             Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                }
+                attention_tracker_.knock(static_cast<uint32_t>(now / 1000));
+                expression = face::Expression::Surprised;
+                color = LedTest::Green;
+                break;
+            case ImuPosture::PickedUp:
+                expression = face::Expression::Surprised;
+                color = LedTest::Blue;
+                break;
+            case ImuPosture::Shaken:
+                expression = face::Expression::Dizzy;
+                color = LedTest::Blue;
+                break;
+            case ImuPosture::Fallen:
+                expression = face::Expression::Confused;
+                color = LedTest::Red;
+                break;
+            default:
+                return;
+        }
+        ApplyReflex(expression, color);
+        std::printf("[fusion] event=%s source=%s knocks=%" PRIu32
+                    " latency_ms=%.1f face=%s wake=%d\n",
+                    sensors::imu_event_name(event.posture),
+                    injected ? "cli" : (event.posture == ImuPosture::Knock ? "int1" : "imu"),
+                    knocks_, (esp_timer_get_time() - event.occurred_us) / 1000.0,
+                    face::expression_id(expression), listen);
+        if (listen) {
+            Application::GetInstance().StartListeningAutomatically();
+        }
+    }
+
+    void PollAttention(const sensors::RadarTrack& track, uint32_t now_ms, int64_t now) {
+        const std::optional<float> radar =
+            track.active ? std::optional{track.angle_deg} : std::nullopt;
+        const std::optional<float> voice = doa_us_ != 0 && now - doa_us_ < kDoaHoldUs
+                                               ? std::optional{doa_.angle_deg}
+                                               : std::nullopt;
+        attention_ = attention_tracker_.update(now_ms, radar, voice);
+        const bool can_move = track_head_.load() && imu_.data().posture == ImuPosture::Flat;
+        HeadSubsystem::Instance().UpdateTracking(can_move ? attention_.head : std::nullopt,
+                                                 head_tracking_);
+        const bool look = attention_.source != sensors::AttentionSource::None;
+        const float head_yaw = head_tracking_.online ? head_tracking_.yaw_deg : 0.0f;
+        const float head_pitch = head_tracking_.online ? head_tracking_.pitch_deg : 0.0f;
+        const float yaw = look ? attention_.eyes.yaw_deg - head_yaw : 0.0f;
+        const float pitch = look ? attention_.eyes.pitch_deg - head_pitch : 0.0f;
+        face_.set_gaze(std::clamp(yaw / 60.0f, -1.0f, 1.0f),
+                       std::clamp(pitch / 35.0f, -1.0f, 1.0f));
+    }
+
+    void PollDoa() {
+        if (clear_doa_.exchange(false)) {
+            doa_us_ = doa_candidate_us_ = 0;
+        }
+        auto& frame = doa_pcm_;
+        if (stereo_queue_ == nullptr || xQueueReceive(stereo_queue_, &frame, 0) != pdTRUE ||
+            head_tracking_.moving || esp_timer_get_time() - frame.captured_us > kDoaHoldUs) {
+            return;
+        }
+        ++doa_frames_;
+        const auto estimate = doa_estimator_.estimate(frame.left.data(), frame.right.data());
+        if (!estimate.valid || estimate.rms < 220.0f) {
+            return;
+        }
+        ++doa_valid_;
+        if (doa_candidate_us_ != 0 && frame.captured_us - doa_candidate_us_ < 230'000 &&
+            std::abs(estimate.angle_deg - doa_candidate_deg_) <= 24.0f) {
+            doa_us_ = frame.captured_us;
+            doa_ = estimate;
+        }
+        doa_candidate_us_ = frame.captured_us;
+        doa_candidate_deg_ = estimate.angle_deg;
     }
 
     void PollRadarProbe(int64_t now) {
@@ -480,6 +721,9 @@ private:
                 err = ledc_update_duty(LEDC_LOW_SPEED_MODE, kVibeChannel);
             }
             vibe_until_us_ = err == ESP_OK && duty != 0 ? now + kVibeTestUs : 0;
+            if (vibe_until_us_ != 0) {
+                vibe_quiet_until_us_ = vibe_until_us_ + 150'000;
+            }
             ESP_LOGI(kTag, "vibe GPIO%d frequency=%" PRIu32 " duty=%u result=%s", kVibrationPwm,
                      ledc_get_freq(LEDC_LOW_SPEED_MODE, kVibeTimer), duty, esp_err_to_name(err));
         }
@@ -494,10 +738,27 @@ private:
         return argc == 2 && std::strcmp(argv[1], action) == 0;
     }
 
+    static bool SetSwitch(const char* arg, std::atomic<bool>& setting) {
+        if (std::strcmp(arg, "on") == 0) {
+            setting.store(true);
+            return true;
+        }
+        if (std::strcmp(arg, "off") == 0) {
+            setting.store(false);
+            return true;
+        }
+        return false;
+    }
+
     static int RadarCommand(void* context, int argc, char** argv) {
         auto& self = *static_cast<Peripherals*>(context);
+        if (argc == 3 && std::strcmp(argv[1], "track") == 0 &&
+            SetSwitch(argv[2], self.track_head_)) {
+            std::printf("[radar] track=%d\n", self.track_head_.load());
+            return 0;
+        }
         if (IsCommand(argc, argv, "probe")) {
-            if (!self.radar_ready_) {
+            if (!self.hardware_ready_.load() || !self.radar_ready_) {
                 std::puts("[radar] UART unavailable");
                 return 1;
             }
@@ -506,7 +767,7 @@ private:
             return 0;
         }
         if (!IsCommand(argc, argv, "dump")) {
-            std::puts("usage: radar dump | probe");
+            std::puts("usage: radar dump | probe | track on|off");
             return 1;
         }
         const auto data = self.Snapshot();
@@ -528,7 +789,72 @@ private:
             "gaze_target=%+.3f gaze_x=%+.3f eye_cx=(%.4f,%.4f)\n",
             data.track.active, data.track.visible, data.track.position.x, data.track.position.y,
             data.track.angle_deg, data.track.gaze_x, data.gaze, data.left_eye, data.right_eye);
+        const auto& head = data.head;
+        std::printf(
+            "[fusion] source=%s eye_yaw=%+.1f track=%d head_online=%d moving=%d "
+            "head_yaw=%+.1f head_pitch=%+.1f target_yaw=%+.1f target_pitch=%+.1f "
+            "moves=%" PRIu32 " eyes_ms=%" PRIu32 " head_ms=%" PRIu32 " lead_ms=%" PRIu32 "\n",
+            AttentionName(data.attention_source), data.eye_yaw_deg, self.track_head_.load(),
+            head.online, head.moving, head.yaw_deg, head.pitch_deg, head.target_yaw_deg,
+            head.target_pitch_deg, head.moves, head.eyes_ms, head.move_ms,
+            head.move_ms - head.eyes_ms);
         return 0;
+    }
+
+    static int ImuCommand(void* context, int argc, char** argv) {
+        auto& self = *static_cast<Peripherals*>(context);
+        if (IsCommand(argc, argv, "irq")) {
+            self.imu_probe_.store(true);
+            return 0;
+        }
+        if (argc == 3 && std::strcmp(argv[1], "sensitivity") == 0) {
+            char* end = nullptr;
+            const long sensitivity = std::strtol(argv[2], &end, 10);
+            if (end != argv[2] && *end == '\0' && sensitivity >= 0 && sensitivity <= 15) {
+                self.tap_sensitivity_request_.store(static_cast<int>(sensitivity));
+                return 0;
+            }
+        }
+        if (argc == 3 && std::strcmp(argv[1], "wake") == 0 && SetSwitch(argv[2], self.imu_wake_)) {
+            std::printf("[imu] wake=%d\n", self.imu_wake_.load());
+            return 0;
+        }
+        if (!IsCommand(argc, argv, "dump")) {
+            std::puts("usage: imu dump | irq | sensitivity 0..15 | wake on|off");
+            return 1;
+        }
+        const auto data = self.Snapshot();
+        const auto& imu = data.imu;
+        std::printf(
+            "[imu] online=%d addr=0x%02x id=0x%02x init=0x%02x samples=%" PRIu32 " errors=%" PRIu32
+            " gpio=%d edges=%" PRIu32 " motion_irqs=%" PRIu32 " tap_irqs=%" PRIu32
+            " knocks=%" PRIu32 " suppressed=%" PRIu32
+            " sensitivity=%u tap_count=%u posture=%s armed=%d wake=%d blocked_posture=%" PRIu32
+            " blocked_filter=%" PRIu32 "\n",
+            imu.online, imu.address, imu.chip_id, imu.init_status, imu.samples, imu.errors, kImuInt,
+            imu.irq_edges, imu.motion_irqs, imu.tap_irqs, data.knocks,
+            data.blocked_knocks + imu.suppressed_taps, imu.tap_sensitivity, imu.tap_count,
+            sensors::imu_event_name(imu.posture), imu.knock_armed, self.imu_wake_.load(),
+            imu.suppressed_taps, data.blocked_knocks);
+        std::printf("[imu] sample_us=%" PRId64
+                    " accel_g=(%+.3f,%+.3f,%+.3f) "
+                    "gyro_dps=(%+.2f,%+.2f,%+.2f) int_level=%d\n",
+                    imu.sampled_us, imu.accel_g.x, imu.accel_g.y, imu.accel_g.z, imu.gyro_dps.x,
+                    imu.gyro_dps.y, imu.gyro_dps.z, gpio_get_level(kImuInt));
+        return 0;
+    }
+
+    static int EventCommand(void* context, int argc, char** argv) {
+        auto& self = *static_cast<Peripherals*>(context);
+        for (const auto event :
+             {ImuPosture::Knock, ImuPosture::PickedUp, ImuPosture::Shaken, ImuPosture::Fallen}) {
+            if (IsCommand(argc, argv, sensors::imu_event_name(event))) {
+                self.reflex_request_.store(static_cast<int>(event));
+                return 0;
+            }
+        }
+        std::puts("usage: event knock | picked_up | shaken | fallen");
+        return 1;
     }
 
     static int I2cCommand(void* context, int argc, char** argv) {
@@ -537,7 +863,7 @@ private:
             return 1;
         }
         auto& self = *static_cast<Peripherals*>(context);
-        if (self.i2c_bus_ == nullptr) {
+        if (!self.hardware_ready_.load() || self.i2c_bus_ == nullptr) {
             std::puts("[i2c] bus unavailable");
             return 1;
         }
@@ -601,7 +927,7 @@ private:
 
     static int LedCommand(void* context, int argc, char** argv) {
         auto& self = *static_cast<Peripherals*>(context);
-        if (self.strip_ == nullptr) {
+        if (!self.hardware_ready_.load() || self.strip_ == nullptr) {
             std::puts("[led] output unavailable");
             return 1;
         }
@@ -626,7 +952,7 @@ private:
 
     static int VibeCommand(void* context, int argc, char** argv) {
         auto& self = *static_cast<Peripherals*>(context);
-        if (!self.vibe_ready_) {
+        if (!self.hardware_ready_.load() || !self.vibe_ready_) {
             std::puts("[vibe] output unavailable");
             return 1;
         }
@@ -726,7 +1052,7 @@ private:
     }
 
     static int AudioCommand(void* context, int argc, char** argv) {
-        (void)context;
+        auto& self = *static_cast<Peripherals*>(context);
         AudioCodec* codec = Board::GetInstance().GetAudioCodec();
         if (codec == nullptr) {
             std::puts("[audio] codec unavailable");
@@ -739,6 +1065,18 @@ private:
                 codec->input_sample_rate(), codec->output_sample_rate(), codec->input_channels(),
                 codec->output_volume(), codec->input_enabled(), codec->output_enabled(),
                 static_cast<int>(Application::GetInstance().GetDeviceState()));
+            return 0;
+        }
+        if (IsCommand(argc, argv, "doa")) {
+            const auto data = self.Snapshot();
+            const int64_t age_ms =
+                data.doa_us != 0 ? (esp_timer_get_time() - data.doa_us) / 1000 : -1;
+            std::printf("[doa] valid=%d age_ms=%" PRId64
+                        " angle=%+.1f delay=%+.2f confidence=%.2f "
+                        "rms=%.1f frames=%" PRIu32 " valid_frames=%" PRIu32 "\n",
+                        age_ms >= 0 && age_ms < kDoaHoldUs / 1000, age_ms, data.doa.angle_deg,
+                        data.doa.delay_samples, data.doa.confidence, data.doa.rms, data.doa_frames,
+                        data.doa_valid);
             return 0;
         }
         if (argc >= 2 && std::strcmp(argv[1], "play") == 0) {
@@ -769,6 +1107,7 @@ private:
                 return 1;
             }
             auto& audio = Application::GetInstance().GetAudioService();
+            const PauseIdleAudioInput pause(audio);
             const ProbeStats stats = CaptureMic(audio, duration_ms / 20, kMicWarmupFrames);
             PrintMicStats("mic", stats);
             return stats.frames > 0 ? 0 : 1;
@@ -812,10 +1151,11 @@ private:
         if (argc >= 2 && std::strcmp(argv[1], "selftest") == 0) {
             const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
             const int volume = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultVolume;
+            const PauseIdleAudioInput pause(Application::GetInstance().GetAudioService());
             return RunAudioSelfTest(codec, freq_hz, volume);
         }
         std::puts(
-            "usage: audio status | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
+            "usage: audio status | doa | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
             "tone16 [Hz] [ms] [volume] | selftest [Hz] [volume]");
         return 1;
     }
@@ -824,22 +1164,48 @@ private:
     Ld2450 radar_{};
     Apds9960 apds_{};
     Aht20 aht_{};
+    Bmi270 imu_{};
     TouchPads touch_{};
     sensors::RadarTracker tracker_{};
+    sensors::AttentionTracker attention_tracker_{};
+    sensors::Attention attention_{};
+    HeadTrackingState head_tracking_{};
     face::FaceEngine face_{};
+    xk::audio::DoaEstimator doa_estimator_{};
+    xk::audio::DoaEstimate doa_{};
+    XiaokouStereoFrame doa_pcm_{};
+    QueueHandle_t stereo_queue_{};
+    float doa_candidate_deg_{};
+    uint32_t doa_frames_{};
+    uint32_t doa_valid_{};
+    int64_t doa_candidate_us_{};
+    int64_t doa_us_{};
     led_strip_handle_t strip_{};
     bool vibe_ready_{};
     bool radar_ready_{};
     int64_t led_until_us_{};
     int64_t vibe_until_us_{};
+    int64_t vibe_quiet_until_us_{};
+    int64_t imu_retry_us_{};
+    int64_t reflex_until_us_{};
+    int64_t next_knock_us_{};
+    int64_t touch_until_us_{};
+    uint32_t knocks_{};
+    uint32_t blocked_knocks_{};
+    uint8_t tap_sensitivity_{Bmi270::kDefaultTapSensitivity};
     std::atomic<LedTest> led_request_{LedTest::None};
     std::atomic<VibeTest> vibe_request_{VibeTest::None};
     std::atomic<bool> calibrate_{false};
     std::atomic<bool> radar_probe_{false};
     std::atomic<bool> i2c_scan_{false};
+    std::atomic<bool> hardware_ready_{false};
+    std::atomic<bool> imu_probe_{false};
+    std::atomic<bool> imu_wake_{true};
+    std::atomic<bool> track_head_{true};
+    std::atomic<bool> clear_doa_{false};
+    std::atomic<int> tap_sensitivity_request_{-1};
+    std::atomic<int> reflex_request_{-1};
     std::atomic<int> face_request_{-1};
-    face::Expression face_expression_{face::Expression::Neutral};
-    char face_expression_id_[16]{"neutral"};
     int64_t radar_probe_until_us_{};
     int64_t radar_bias_until_us_{};
     unsigned scan_address_{};
@@ -851,6 +1217,18 @@ private:
 Peripherals* g_peripherals = nullptr;
 
 }  // namespace
+
+void XiaokouSubmitStereo(const XiaokouStereoFrame& frame) {
+    if (g_peripherals != nullptr) {
+        g_peripherals->SubmitStereo(frame);
+    }
+}
+
+void XiaokouClearDoa() {
+    if (g_peripherals != nullptr) {
+        g_peripherals->ClearDoa();
+    }
+}
 
 void StartXiaokouPeripherals() {
     static Peripherals peripherals;
