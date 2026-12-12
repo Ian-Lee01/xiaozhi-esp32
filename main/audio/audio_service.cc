@@ -118,7 +118,8 @@ void AudioService::Start() {
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
-                                           AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
+                                           AS_EVENT_AUDIO_INPUT_STOP_REQUEST |
+                                           AS_EVENT_PCM_MONITOR_RUNNING);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
@@ -240,9 +241,10 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 }
 
 void AudioService::AudioInputTask() {
-    constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
-                                                  AS_EVENT_WAKE_WORD_RUNNING |
-                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+    constexpr EventBits_t kAudioInputActiveBits =
+        AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
+        AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_PCM_MONITOR_RUNNING;
+    std::vector<int16_t> monitor_data;
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -314,6 +316,10 @@ void AudioService::AudioInputTask() {
                 audio_engine_->Feed(std::move(data));
                 continue;
             }
+        }
+
+        if ((bits & AS_EVENT_PCM_MONITOR_RUNNING) && ReadAudioData(monitor_data, 16000, 160)) {
+            continue;
         }
 
         // Read timeout/error should not terminate the input task.
@@ -732,6 +738,14 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             audio_engine_->EnableVoiceProcessing(false);
         }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+    }
+}
+
+void AudioService::EnablePcmMonitor(bool enable) {
+    if (enable) {
+        xEventGroupSetBits(event_group_, AS_EVENT_PCM_MONITOR_RUNNING);
+    } else {
+        xEventGroupClearBits(event_group_, AS_EVENT_PCM_MONITOR_RUNNING);
     }
 }
 

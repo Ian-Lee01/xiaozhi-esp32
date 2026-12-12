@@ -18,6 +18,7 @@
 #include <freertos/task.h>
 
 #include "application.h"
+#include "xiaokou_apps.h"
 #include "xiaokou_core/brain/pet_brain.h"
 #include "xiaokou_core/effects/led_effects.h"
 #include "xiaokou_core/effects/sfx_synth.h"
@@ -212,14 +213,25 @@ private:
 
         const bool trigger_blink = (out.blink_seq != last_blink_seq_);
         last_blink_seq_ = out.blink_seq;
-        XiaokouApplyBrainFace(out.expression, out.has_overlay_override, out.overlay_override,
+        const auto expression =
+            XiaokouAppsFocusing() && out.expression == xk::face::Expression::Neutral
+                ? xk::face::Expression::Thinking
+                : out.expression;
+        XiaokouApplyBrainFace(expression, out.has_overlay_override, out.overlay_override,
                               out.overlay_override_level, out.gaze_x, out.gaze_y, out.audio_level,
                               out.breath_level, trigger_blink);
 
-        XiaokouApplyBrainLed(out.led_pixels.data(), static_cast<int>(out.led_pixels.size()));
+        auto pixels = out.led_pixels;
+        if (XiaokouAppsDnd()) {
+            for (auto& pixel : pixels) {
+                pixel = {static_cast<uint8_t>(pixel.r / 4), static_cast<uint8_t>(pixel.g / 4),
+                         static_cast<uint8_t>(pixel.b / 4)};
+            }
+        }
+        XiaokouApplyBrainLed(pixels.data(), static_cast<int>(pixels.size()));
         XiaokouApplyBrainVibe(out.quiet_mode ? 0.0f : out.vibe_strength);
 
-        if (!out.quiet_mode && !out.head_grabbed) {
+        if (!out.quiet_mode && !out.head_grabbed && !XiaokouAppsDancing()) {
             if (out.action_seq != last_action_seq_) {
                 last_action_seq_ = out.action_seq;
                 head.StartActionFromBrain(out.action);

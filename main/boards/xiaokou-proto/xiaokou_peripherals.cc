@@ -244,6 +244,18 @@ public:
                  &AudioCommand);
     }
 
+    i2c_master_bus_handle_t I2c() const { return i2c_bus_; }
+
+    void GetFaceFrame(face::FaceFrame& frame) {
+        const std::lock_guard lock(readings_mutex_);
+        frame = face_frame_;
+    }
+
+    void GlanceForApp(bool notification) {
+        const int64_t until = esp_timer_get_time() + 1'100'000;
+        app_glance_.store(notification ? until : -until);
+    }
+
     void RequestExpression(const char* expression_id, uint32_t manual_hold_ms = 0) {
         face::Expression expression{};
         if (!face::expression_from_id(expression_id, expression)) {
@@ -449,12 +461,21 @@ private:
             } else if (!brain_face_active_.load()) {
                 face_.set_gaze(track.gaze_x, 0.0f);
             }
+            const auto glance = app_glance_.load();
+            if (std::abs(glance) > now) {
+                face_.set_gaze(glance > 0 ? 0.65f : 0.0f, glance > 0 ? -0.80f : 0.20f);
+                if (last_app_glance_ != glance && glance < 0) {
+                    face_.force_blink();
+                }
+            }
+            last_app_glance_ = glance;
             face_.update((now - previous) / 1'000'000.0f);
             previous = now;
 
             {
                 const auto& applied_frame = face_.frame();
                 const std::lock_guard<std::mutex> lock(readings_mutex_);
+                face_frame_ = applied_frame;
                 face_expression_ = applied_frame.expression;
                 std::snprintf(face_expression_id_, sizeof(face_expression_id_), "%s",
                               face::expression_id(applied_frame.expression));
@@ -1051,6 +1072,9 @@ private:
     TouchPads touch_{};
     sensors::RadarTracker tracker_{};
     face::FaceEngine face_{};
+    face::FaceFrame face_frame_{};
+    std::atomic<int64_t> app_glance_{0};
+    int64_t last_app_glance_{0};
     led_strip_handle_t strip_{};
     bool vibe_ready_{};
     bool radar_ready_{};
@@ -1113,6 +1137,22 @@ void StartXiaokouPeripherals() {
     static Peripherals peripherals;
     g_peripherals = &peripherals;
     peripherals.Start();
+}
+
+i2c_master_bus_handle_t XiaokouPeripheralI2c() {
+    return g_peripherals ? g_peripherals->I2c() : nullptr;
+}
+
+void XiaokouGetFaceFrame(xk::face::FaceFrame& frame) {
+    if (g_peripherals) {
+        g_peripherals->GetFaceFrame(frame);
+    }
+}
+
+void XiaokouGlanceForApp(bool notification) {
+    if (g_peripherals) {
+        g_peripherals->GlanceForApp(notification);
+    }
 }
 
 void XiaokouRequestFaceExpression(const char* expression_id) {

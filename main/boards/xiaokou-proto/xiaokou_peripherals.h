@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <driver/i2c_master.h>
 #include <esp_err.h>
 
 #include "xiaokou_core/face/face_types.h"
@@ -20,6 +21,9 @@ struct XiaokouSensorSummary {
 
 // Start the board's sensor task and register commands on the shared console.
 void StartXiaokouPeripherals();
+i2c_master_bus_handle_t XiaokouPeripheralI2c();
+void XiaokouGetFaceFrame(xk::face::FaceFrame& frame);
+void XiaokouGlanceForApp(bool notification);
 
 // M3-B: route an expression request (ASCII id, e.g. "angry") to the vector face engine.
 // Thread-safe: the request is consumed by the peripheral task, which owns the FaceEngine.

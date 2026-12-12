@@ -18,6 +18,7 @@
 #include <esp_timer.h>
 
 #include "mcp_server.h"
+#include "xiaokou_apps.h"
 #include "xiaokou_brain.h"
 #include "xiaokou_core/events/event_bus.h"
 #include "xiaokou_core/face/face_types.h"
@@ -84,14 +85,14 @@ std::string HeadStatusText() {
     std::snprintf(buffer, sizeof(buffer),
                   "head_online=%d pan=%.1f tilt=%.1f target=(%.1f,%.1f) action=%s "
                   "running=%d expression=%s guard=%s torque=%s | %s | "
-                  "presence=%d dist=%.2fm temp=%.1fC rh=%.0f%% lux=%.0f",
+                  "presence=%d dist=%.2fm temp=%.1fC rh=%.0f%% lux=%.0f app=%s",
                   (status.pan_online && status.tilt_online) ? 1 : 0, status.pan_deg,
                   status.tilt_deg, status.pan_target_deg, status.tilt_target_deg,
                   xk::motion::action_id(status.action), status.action_running ? 1 : 0, face,
                   status.protecting ? "protecting" : "idle",
                   status.torque_enabled ? "enabled" : "free", brain_summary,
                   sensors.radar_present ? 1 : 0, sensors.radar_distance_m, sensors.temp_c,
-                  sensors.rh_pct, sensors.lux);
+                  sensors.rh_pct, sensors.lux, XiaokouAppsActiveId());
     return std::string(buffer);
 }
 
