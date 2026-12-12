@@ -5,6 +5,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "config.h"
+#include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_core/face/face_engine.h"
 #include "xiaokou_hal_esp/peripherals.h"
 
@@ -83,8 +84,9 @@ struct Readings {
 };
 
 // M2-A 音频链路诊断：扬声器正弦音 + 双麦声学回环。
-// `audio tone` 只发声；`audio selftest` 在发声的同时采麦克风，用 RMS 与 Goertzel
-// 幅值判断喇叭是否真的在响，从而无需人耳即可在台架上自动判定外放链路。
+// `audio tone` 只发声；`audio selftest` 在发声的同时采麦克风，用 xiaokou_core 的
+// 声学回环检测（逐帧去直流 RMS + Goertzel 频率选择性）判断喇叭是否真的在响，
+// 从而无需人耳即可在台架上自动判定外放链路。
 constexpr int kToneChunkSamples = 480;  // 10 ms @ 48 kHz
 constexpr int kMicFrameSamples = 320;   // 20 ms @ 16 kHz
 constexpr int kToneAmplitude = 20000;   // PCM16 峰值，约 -4 dBFS
@@ -92,7 +94,6 @@ constexpr int kToneDefaultHz = 1000;
 constexpr int kToneDefaultMs = 1000;
 constexpr int kToneDefaultVolume = 50;
 constexpr int kMicWarmupFrames = 10;
-constexpr double kPi = 3.14159265358979323846;
 
 struct ToneRequest {
     AudioCodec* codec{};
@@ -102,86 +103,36 @@ struct ToneRequest {
     std::atomic<bool> done{false};
 };
 
-struct MicStats {
-    int frames{};
-    double mean{};
-    double rms{};
-    double rms_max{};
-    double mag_50{};
-    double mag_100{};
-    double mag_500{};
-    double mag_1k{};
-    double mag_2k{};
-    double mag_4k{};
-};
-
-double GoertzelMagnitude(const int16_t* samples, int count, int sample_rate, int freq_hz);
+using xk::audio::AcousticProbe;
+using xk::audio::LoopbackVerdict;
+using xk::audio::ProbeStats;
+using xk::audio::SineTone;
 
 // 采样走 AudioService::ReadAudioData，借用服务自己的输入使能与时间戳管理，
 // 避免 AudioService 的电源计时器在采集过程中把麦克风关掉。
-MicStats CaptureMic(AudioService& audio, int frames, int warmup_frames) {
-    MicStats stats;
+ProbeStats CaptureMic(AudioService& audio, int frames, int warmup_frames) {
+    AcousticProbe probe(kMicSampleRate, kMicFrameSamples);
     std::vector<int16_t> frame(kMicFrameSamples);
-    double sum_sample = 0.0;
-    double sum_square = 0.0;
-    double sum_50 = 0.0;
-    double sum_100 = 0.0;
-    double sum_500 = 0.0;
-    double sum_1k = 0.0;
-    double sum_2k = 0.0;
-    double sum_4k = 0.0;
-    int64_t sample_count = 0;
     for (int index = 0; index < frames; ++index) {
         std::fill(frame.begin(), frame.end(), 0);
         if (!audio.ReadAudioData(frame, kMicSampleRate, kMicFrameSamples)) {
             break;
         }
-        double frame_sum = 0.0;
-        double frame_square = 0.0;
-        for (const int16_t sample : frame) {
-            frame_sum += sample;
-            frame_square += static_cast<double>(sample) * sample;
-        }
-        const double rms = std::sqrt(frame_square / static_cast<double>(frame.size()));
         if (index < warmup_frames) {
             continue;
         }
-        sum_sample += frame_sum;
-        sum_square += frame_square;
-        sample_count += static_cast<int64_t>(frame.size());
-        sum_50 += GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 50);
-        sum_100 +=
-            GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 100);
-        sum_500 +=
-            GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 500);
-        sum_1k +=
-            GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 1000);
-        sum_2k +=
-            GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 2000);
-        sum_4k +=
-            GoertzelMagnitude(frame.data(), static_cast<int>(frame.size()), kMicSampleRate, 4000);
-        stats.rms_max = std::max(stats.rms_max, rms);
-        ++stats.frames;
+        probe.add_frame(frame.data(), static_cast<int>(frame.size()));
     }
-    if (stats.frames > 0 && sample_count > 0) {
-        stats.mean = sum_sample / static_cast<double>(sample_count);
-        stats.rms = std::sqrt(sum_square / static_cast<double>(sample_count));
-        stats.mag_50 = sum_50 / stats.frames;
-        stats.mag_100 = sum_100 / stats.frames;
-        stats.mag_500 = sum_500 / stats.frames;
-        stats.mag_1k = sum_1k / stats.frames;
-        stats.mag_2k = sum_2k / stats.frames;
-        stats.mag_4k = sum_4k / stats.frames;
-    }
-    return stats;
+    return probe.stats();
 }
 
-void PrintMicStats(const char* label, const MicStats& stats) {
+void PrintMicStats(const char* label, const ProbeStats& stats) {
     std::printf(
-        "[audio] %s frames=%d mean=%.1f rms=%.1f rms_max=%.1f "
-        "mags50_100_500_1k_2k_4k=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f\n",
-        label, stats.frames, stats.mean, stats.rms, stats.rms_max, stats.mag_50, stats.mag_100,
-        stats.mag_500, stats.mag_1k, stats.mag_2k, stats.mag_4k);
+        "[audio] %s frames=%d dc=%.1f rms=%.1f rms_max=%.1f peak=%.1f "
+        "mags50_100_500_623_831_1k_2k_4k=%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f/%.2f\n",
+        label, stats.frames, stats.dc, stats.rms, stats.rms_max, stats.peak,
+        stats.band_mag(50), stats.band_mag(100), stats.band_mag(500), stats.band_mag(623),
+        stats.band_mag(831), stats.band_mag(1000), stats.band_mag(2000), stats.band_mag(4000));
 }
 
 void ToneTask(void* arg) {
@@ -192,17 +143,10 @@ void ToneTask(void* arg) {
     codec->EnableOutput(true);
 
     std::vector<int16_t> chunk(kToneChunkSamples);
-    const double step = 2.0 * kPi * request->freq_hz / kSpeakerSampleRate;
-    double phase = 0.0;
+    SineTone tone(kSpeakerSampleRate, request->freq_hz, kToneAmplitude);
     const int frames = std::max(1, request->duration_ms / 10);
     for (int frame = 0; frame < frames; ++frame) {
-        for (int i = 0; i < kToneChunkSamples; ++i) {
-            chunk[i] = static_cast<int16_t>(std::lrint(kToneAmplitude * std::sin(phase)));
-            phase += step;
-            if (phase >= 2.0 * kPi) {
-                phase -= 2.0 * kPi;
-            }
-        }
+        tone.fill(chunk.data(), kToneChunkSamples);
         codec->OutputData(chunk);
     }
 
@@ -210,20 +154,6 @@ void ToneTask(void* arg) {
     codec->EnableOutput(false);
     request->done.store(true);
     vTaskDelete(nullptr);
-}
-
-double GoertzelMagnitude(const int16_t* samples, int count, int sample_rate, int freq_hz) {
-    const double omega = 2.0 * kPi * freq_hz / sample_rate;
-    const double coeff = 2.0 * std::cos(omega);
-    double s1 = 0.0;
-    double s2 = 0.0;
-    for (int i = 0; i < count; ++i) {
-        const double s0 = samples[i] + coeff * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-    }
-    const double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-    return std::sqrt(std::max(0.0, power)) / count;
 }
 
 esp_err_t StartTone(AudioCodec* codec, int freq_hz, int duration_ms, int volume,
@@ -687,39 +617,33 @@ private:
 
         // 等上一次提示音播完，避免把它的声音算进静音基线。
         WaitPlaybackIdle(audio, 15000);
-        const MicStats baseline = CaptureMic(audio, kBaselineMs / 20, kMicWarmupFrames);
+        const ProbeStats baseline = CaptureMic(audio, kBaselineMs / 20, kMicWarmupFrames);
         PrintMicStats("baseline", baseline);
 
         // 阶段 1：走 AudioService 的本地提示音播放链路（解码→重采样→I2S→功放）。
         audio.PlaySound(Lang::Sounds::OGG_SUCCESS);
-        const MicStats chime = CaptureMic(audio, kChimeMs / 20, 0);
+        const ProbeStats chime = CaptureMic(audio, kChimeMs / 20, 0);
         PrintMicStats("chime", chime);
 
-        // 阶段 2：绕过解码，直接向 I2S 写 1 kHz 正弦，用频率选择性做交叉验证。
+        // 阶段 2：绕过解码，直接向 I2S 写正弦，用频率选择性做交叉验证。
         WaitPlaybackIdle(audio, 15000);
         ToneRequest* request = nullptr;
         if (StartTone(codec, freq_hz, kToneMs, volume, &request) != ESP_OK) {
             std::puts("[audio] tone task could not start");
             return 1;
         }
-        const MicStats tone = CaptureMic(audio, kToneMs / 20, 2);
+        const ProbeStats tone = CaptureMic(audio, kToneMs / 20, 2);
         WaitTone(request);
         PrintMicStats("tone", tone);
 
-        const double floor = std::max(baseline.rms, 30.0);
-        const bool chime_detected =
-            chime.frames > 0 && chime.rms_max > std::max(floor * 3.0, 300.0);
-        const bool tone_detected =
-            tone.frames > 0 && tone.rms > std::max(floor * 2.5, 200.0) &&
-            tone.mag_1k > std::max(tone.mag_500, tone.mag_2k) * 3.0;
-        const double snr_db = 20.0 * std::log10((tone.rms + 1.0) / (baseline.rms + 1.0));
-        const bool passed = chime_detected && tone_detected;
-        std::printf("[audio] chime_detected=%d tone_detected=%d snr_db=%.1f\n", chime_detected,
-                    tone_detected, snr_db);
+        const LoopbackVerdict verdict = xk::audio::evaluate_loopback(baseline, chime, tone, freq_hz);
+        std::printf("[audio] chime_detected=%d tone_detected=%d snr_db=%.1f chime_mag=%.2f\n",
+                    verdict.chime_detected, verdict.tone_detected, verdict.snr_db,
+                    verdict.chime_mag);
         std::printf("[audio] selftest RESULT=%s snr_db=%.1f tone_mag=%.2f alt_mag=%.2f\n",
-                    passed ? "PASS" : "FAIL", snr_db, tone.mag_1k,
-                    std::max(tone.mag_500, tone.mag_2k));
-        return passed ? 0 : 1;
+                    verdict.passed ? "PASS" : "FAIL", verdict.snr_db, verdict.tone_mag,
+                    verdict.alt_mag);
+        return verdict.passed ? 0 : 1;
     }
 
     static int AudioCommand(void* context, int argc, char** argv) {
@@ -766,7 +690,7 @@ private:
                 return 1;
             }
             auto& audio = Application::GetInstance().GetAudioService();
-            const MicStats stats = CaptureMic(audio, duration_ms / 20, kMicWarmupFrames);
+            const ProbeStats stats = CaptureMic(audio, duration_ms / 20, kMicWarmupFrames);
             PrintMicStats("mic", stats);
             return stats.frames > 0 ? 0 : 1;
         }
