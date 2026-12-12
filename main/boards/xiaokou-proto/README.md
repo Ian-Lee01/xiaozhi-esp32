@@ -96,3 +96,7 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 正常，会听到约 1.5 秒的 1 kHz 提示音）。直接操作 codec 前后会等待 `AudioService` 的
 电源计时器自行停止，避免它在采样中途关闭麦克风或功放。
 
+另外，短按 `BOOT` 结束录音后，回复的第一帧 PCM 写入 I²S 时会打印
+`XiaokouProto: reply audio latency=... ms (listen stop -> first PCM write)`，
+可直接作为 M2 验收“首包语音到达响应”的测量值。
+

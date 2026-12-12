@@ -5,7 +5,9 @@
 #include "wifi_board.h"
 #include "xiaokou_peripherals.h"
 
+#include <driver/i2s_std.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include "xiaokou_hal_esp/servo_subsystem.h"
 
@@ -19,6 +21,10 @@ namespace {
 constexpr char kTag[] = "XiaokouProto";
 // A 16-bit shift preserves the native scale. Use 12 dB of digital gain for speech.
 constexpr int kMicPcmShift = 14;
+
+// M2 验收的“首包语音到达响应”测量点：BOOT 结束录音时记录时间戳，回复的第一帧 PCM
+// 真正写入 I2S（=功放开始出声）时打印差值。该日志可直接作为 docs/06 M2 验收证据。
+std::atomic<int64_t> g_listen_stop_us{-1};
 
 class XiaokouProtoAudioCodec : public NoAudioCodecSimplex {
 public:
@@ -39,12 +45,25 @@ public:
         ESP_LOGI(kTag, "Microphone %s", muted ? "muted" : "unmuted");
     }
 
+    /** @brief 用户结束录音时打点，等待回复第一帧 PCM 写入 I2S 时打印端到端时延。 */
+    void MarkListenStop() { g_listen_stop_us.store(esp_timer_get_time()); }
+
 private:
     std::array<std::array<int32_t, 2>, AUDIO_CODEC_DMA_FRAME_NUM> stereo_buffer_{};
     std::atomic<bool> muted_{false};
     int peak_left_ = 0;
     int peak_right_ = 0;
     int measured_samples_ = 0;
+
+    int Write(const int16_t* data, int samples) override {
+        const int64_t stop_us = g_listen_stop_us.exchange(-1);
+        if (stop_us >= 0) {
+            const int64_t now_us = esp_timer_get_time();
+            ESP_LOGI(kTag, "reply audio latency=%.1f ms (listen stop -> first PCM write)",
+                     static_cast<double>(now_us - stop_us) / 1000.0);
+        }
+        return NoAudioCodecSimplex::Write(data, samples);
+    }
 
     int Read(int16_t* dest, int samples) override {
         constexpr uint32_t kReadTimeoutMs = 200;
@@ -88,12 +107,13 @@ private:
 class XiaokouProto : public WifiBoard {
 public:
     XiaokouProto() {
-        boot_button_.OnClick([]() {
+        boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             const auto state = app.GetDeviceState();
             if (state == kDeviceStateIdle || state == kDeviceStateNotifying) {
                 app.StartListening();
             } else if (state == kDeviceStateListening) {
+                GetAudioCodec()->MarkListenStop();
                 app.StopListening();
             } else if (state == kDeviceStateWifiConfiguring || state == kDeviceStateAudioTesting ||
                        state == kDeviceStateSpeaking) {
