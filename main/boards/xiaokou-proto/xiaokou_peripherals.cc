@@ -715,6 +715,21 @@ private:
             std::printf("[audio] tone done freq_hz=%d duration_ms=%d\n", freq_hz, duration_ms);
             return 0;
         }
+        if (argc >= 2 && std::strcmp(argv[1], "tone16") == 0) {
+            const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
+            const int duration_ms = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultMs;
+            const int volume = argc >= 5 ? std::atoi(argv[4]) : kToneDefaultVolume;
+            if (freq_hz < 100 || freq_hz > 12000 || duration_ms < 100 || duration_ms > 5000 ||
+                volume < 1 || volume > 100) {
+                std::puts("usage: audio tone16 [100-12000 Hz] [100-5000 ms] [1-100 volume]");
+                return 1;
+            }
+            QuiesceAudioPowerTimer(codec);
+            const esp_err_t err = XiaokouAudioTone16Bit(freq_hz, duration_ms, volume);
+            std::printf("[audio] tone16 %s freq_hz=%d duration_ms=%d volume=%d\n",
+                        esp_err_to_name(err), freq_hz, duration_ms, volume);
+            return err == ESP_OK ? 0 : 1;
+        }
         if (argc >= 2 && std::strcmp(argv[1], "selftest") == 0) {
             const int freq_hz = argc >= 3 ? std::atoi(argv[2]) : kToneDefaultHz;
             const int volume = argc >= 4 ? std::atoi(argv[3]) : kToneDefaultVolume;
@@ -722,7 +737,7 @@ private:
         }
         std::puts(
             "usage: audio status | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
-            "selftest [Hz] [volume]");
+            "tone16 [Hz] [ms] [volume] | selftest [Hz] [volume]");
         return 1;
     }
 

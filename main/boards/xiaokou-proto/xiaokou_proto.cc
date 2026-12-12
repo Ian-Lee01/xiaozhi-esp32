@@ -9,12 +9,15 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_hal_esp/servo_subsystem.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -47,6 +50,69 @@ public:
 
     /** @brief 用户结束录音时打点，等待回复第一帧 PCM 写入 I2S 时打印端到端时延。 */
     void MarkListenStop() { g_listen_stop_us.store(esp_timer_get_time()); }
+
+    /**
+     * @brief 备用输出格式自检：把 TX 临时改为 16-bit 立体声 48 kHz 并直接写 I2S。
+     *
+     * MAX98357A 最常见的兼容配置是 16-bit 立体声（BCLK=32×fs）。当默认的 32-bit
+     * 单声道双槽配置听不到声音时，用本自检排除“32-bit 帧格式未被功放识别”这一软件疑点。
+     * 结束后恢复默认槽/时钟配置，避免影响正常播放。
+     */
+    esp_err_t PlayTone16Bit(int freq_hz, int duration_ms, int volume) {
+        if (freq_hz < 100 || freq_hz > 12000 || duration_ms < 100 || duration_ms > 5000 ||
+            volume < 1 || volume > 100) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (output_enabled_) {
+            EnableOutput(false);
+        }
+
+        i2s_std_slot_config_t slot =
+            I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+        slot.slot_mask = I2S_STD_SLOT_BOTH;
+        esp_err_t err = i2s_channel_reconfig_std_slot(tx_handle_, &slot);
+        if (err == ESP_OK) {
+            const i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(kSpeakerSampleRate);
+            err = i2s_channel_reconfig_std_clock(tx_handle_, &clk);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(kTag, "tone16 reconfig failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        EnableOutput(true);
+
+        constexpr int kChunkSamples = 480;  // 10 ms @ 48 kHz
+        const double volume_factor = std::pow(volume / 100.0, 2.0) * 65536.0;
+        xk::audio::SineTone tone(kSpeakerSampleRate, freq_hz, 20000);
+        std::vector<int16_t> mono(kChunkSamples);
+        std::vector<int16_t> interleaved(kChunkSamples * 2);
+        const int frames = std::max(1, duration_ms / 10);
+        for (int frame = 0; frame < frames && err == ESP_OK; ++frame) {
+            tone.fill(mono.data(), kChunkSamples);
+            for (int i = 0; i < kChunkSamples; ++i) {
+                const auto value = static_cast<int16_t>(
+                    std::clamp(static_cast<int>(std::lround(mono[i] * volume_factor / 65536.0)),
+                               -32768, 32767));
+                interleaved[2 * i] = value;
+                interleaved[2 * i + 1] = value;
+            }
+            size_t written = 0;
+            err = i2s_channel_write(tx_handle_, interleaved.data(),
+                                    interleaved.size() * sizeof(int16_t), &written,
+                                    portMAX_DELAY);
+        }
+        EnableOutput(false);
+
+        // 恢复文件默认的 32-bit 单声道双槽 48 kHz（正常播放依赖该配置）。
+        slot = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO);
+        slot.slot_mask = I2S_STD_SLOT_BOTH;
+        const i2s_std_clk_config_t restore_clk = I2S_STD_CLK_DEFAULT_CONFIG(kSpeakerSampleRate);
+        if (i2s_channel_reconfig_std_slot(tx_handle_, &slot) != ESP_OK ||
+            i2s_channel_reconfig_std_clock(tx_handle_, &restore_clk) != ESP_OK) {
+            ESP_LOGE(kTag, "tone16 restore config failed");
+        }
+        return err;
+    }
 
 private:
     std::array<std::array<int32_t, 2>, AUDIO_CODEC_DMA_FRAME_NUM> stereo_buffer_{};
@@ -157,5 +223,13 @@ private:
 };
 
 }  // namespace
+
+esp_err_t XiaokouAudioTone16Bit(int freq_hz, int duration_ms, int volume) {
+    auto* codec = static_cast<XiaokouProtoAudioCodec*>(Board::GetInstance().GetAudioCodec());
+    if (codec == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return codec->PlayTone16Bit(freq_hz, duration_ms, volume);
+}
 
 DECLARE_BOARD(XiaokouProto);

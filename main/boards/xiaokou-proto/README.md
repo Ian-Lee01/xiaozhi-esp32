@@ -86,9 +86,10 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 | --- | --- |
 | `audio status` | 打印编解码器采样率（麦 16 kHz / 扬声器 48 kHz）、通道数、音量、输入输出使能与设备状态。 |
 | `audio play [success\|popup\|welcome\|exclamation\|wificonfig]` | 走 `AudioService::PlaySound` 的本地提示音播放链路（解码→重采样→I²S→功放），默认 `success`。 |
-| `audio mic [ms]` | 用 `AudioService::ReadAudioData` 采集麦克风，打印帧数、均值、RMS、峰值与 50/100/500/1k/2k/4k Hz 的 Goertzel 幅值。 |
-| `audio tone [Hz] [ms] [volume]` | 绕过解码，直接向 I²S 写单音正弦（默认 1000 Hz / 1000 ms / 音量 50），用于人耳确认外放或万用表测功放输出。 |
-| `audio selftest [Hz] [volume]` | 先采静音基线，再依次播放 `success` 提示音与 1.5 s 单音，同时用双 INMP441 采声做 RMS + Goertzel 频率选择性判定，最后输出 `[audio] selftest RESULT=PASS/FAIL`。 |
+| `audio mic [ms]` | 用 `AudioService::ReadAudioData` 采集麦克风，打印帧数、直流均值、RMS、峰值与 50/100/500/623/831/1k/2k/4k Hz 的 Goertzel 幅值。 |
+| `audio tone [Hz] [ms] [volume]` | 默认 32-bit 单声道双槽配置，直接向 I²S 写单音正弦（默认 1000 Hz / 1000 ms / 音量 50），用于人耳确认外放或万用表测功放输出。 |
+| `audio tone16 [Hz] [ms] [volume]` | 把 TX 临时改为 **16-bit 立体声 48 kHz**（`BCLK=32×fs`，MAX98357A 最常见兼容配置）写单音，用于排除“32-bit 帧格式未被功放识别”这一类软件疑点，结束后自动恢复默认配置。 |
+| `audio selftest [Hz] [volume]` | 先采静音基线，再依次播放 `success` 提示音与 1.5 s 单音，同时用双 INMP441 采声做去直流 RMS + Goertzel 频率选择性判定，最后输出 `[audio] selftest RESULT=PASS/FAIL`。 |
 
 `audio selftest` 用麦克风回声判断功放与喇叭是否真的发声，因此不需要人耳即可在台架上
 自动验证 I²S → MAX98357A → 喇叭 → 麦克风 的整条外放链路。`tools/hil/audio_hil_test.py`
