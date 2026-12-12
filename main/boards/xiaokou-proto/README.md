@@ -52,3 +52,28 @@ servo selftest                 # 无人值守 HIL 自检：50Hz/脉宽映射/缓
 到达目标后保持 400ms 自动断波（PWM 输出恒低、舵机无保持扭矩），`servo status` 中相位变为
 `detached`；再次 `move`/`attach` 会自动恢复输出。`servo selftest` 的每项输出 `[PASS]/[FAIL]`，
 最后一行 `[servo-selftest] RESULT=PASS checks=N/N` 可直接被自动化脚本断言。
+
+## M4-A 感知与氛围外设
+
+外设与开发板共地。APDS-9960 和 AHT20 接 3.3 V，共用 `SDA=GPIO17`、`SCL=GPIO18`。
+APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电源脚 `VL` 接到同一条 3.3 V 电源轨，
+`PS` 闭合时 `VL` 可悬空。LD2450 接外部 5 V，雷达 `TX` 接 `GPIO41`，
+使用 UART2、256000 bps、8N1。头顶、后背、下巴铜箔依次接 `GPIO1/2/14`。
+灯条 `IN` 接 `GPIO48`，带驱动管的振动模块 `IN` 接 `GPIO8`。
+
+| 串口命令 | 输出或动作 |
+| --- | --- |
+| `radar dump` | 最近一帧的三个原始目标槽、串口字节数、帧龄、选人角度、眼睛横向位置。 |
+| `radar probe` | 采集 GPIO41 的串口边沿并估算实际波特率。出现零边沿时，额外检查输入是否随弱下拉变化。 |
+| `i2c scan` | 异步扫描总线，约 2.3 s 后打印设备数。APDS-9960 为 `0x39`，AHT20 为 `0x38`。 |
+| `sensors dump` | APDS 接近量、RGBC、照度估算、最近手势，AHT20 温湿度与 CRC 计数，以及三路触摸状态。 |
+| `touch dump`、`touch calibrate` | 读取或重建触摸基线。校准时松开三片铜箔，等待三路均显示 `ready=1`。 |
+| `led test red`、`led test green`、`led test blue`、`led test white` | 点亮八颗灯 2 s，单色通道最高 `76/255`。用 `led off` 提前熄灭。 |
+| `vibe test` | 在 `GPIO8` 输出约 250 ms 的 1 kHz PWM。用 `vibe off` 提前停止。 |
+
+开机时让 APDS-9960 正前方保持无遮挡，固件会用接近与手势背景值设置阈值。串口的
+`enter` 和 `exit` 分别显示接近进入阈值和手势退出阈值。
+
+雷达在前方 0.3–3 m 内优先选最近目标，靠坐标持续跟随。候选持续 400 ms 比当前目标近至少
+0.3 m 时切换。短时丢失保留视线 350 ms，随后矢量眼睛回中。无屏原型可从
+`gaze_x` 和 `eye_cx` 读取眼睛引擎的输出。

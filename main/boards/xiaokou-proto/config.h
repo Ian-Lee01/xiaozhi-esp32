@@ -18,4 +18,13 @@ inline constexpr gpio_num_t kMuteButton = GPIO_NUM_3;
 inline constexpr gpio_num_t kArmLeftPwm = GPIO_NUM_47;
 inline constexpr gpio_num_t kArmRightPwm = GPIO_NUM_46;
 
+inline constexpr gpio_num_t kRadarRx = GPIO_NUM_41;
+inline constexpr gpio_num_t kSensorSda = GPIO_NUM_17;
+inline constexpr gpio_num_t kSensorScl = GPIO_NUM_18;
+inline constexpr gpio_num_t kTouchHead = GPIO_NUM_1;
+inline constexpr gpio_num_t kTouchBack = GPIO_NUM_2;
+inline constexpr gpio_num_t kTouchChin = GPIO_NUM_14;
+inline constexpr gpio_num_t kAmbientLed = GPIO_NUM_48;
+inline constexpr gpio_num_t kVibrationPwm = GPIO_NUM_8;
+
 #endif

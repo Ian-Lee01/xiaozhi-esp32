@@ -3,6 +3,7 @@
 #include "codecs/no_audio_codec.h"
 #include "config.h"
 #include "wifi_board.h"
+#include "xiaokou_peripherals.h"
 
 #include <esp_log.h>
 
@@ -109,6 +110,7 @@ public:
         servo_config.arm_left_pin = kArmLeftPwm;
         servo_config.arm_right_pin = kArmRightPwm;
         const esp_err_t servo_err = servo.Start(servo_config);
+        StartXiaokouPeripherals();
         if (servo_err != ESP_OK) {
             ESP_LOGE(kTag, "servo subsystem start failed: %s", esp_err_to_name(servo_err));
         } else if (servo.StartConsole() != ESP_OK) {
