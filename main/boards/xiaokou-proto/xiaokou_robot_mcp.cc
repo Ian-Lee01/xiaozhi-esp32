@@ -15,11 +15,15 @@
 
 #include <esp_console.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include "mcp_server.h"
+#include "xiaokou_brain.h"
+#include "xiaokou_core/events/event_bus.h"
 #include "xiaokou_core/face/face_types.h"
 #include "xiaokou_core/motion/action.h"
 #include "xiaokou_hal_esp/head_subsystem.h"
+#include "xiaokou_hal_esp/servo_subsystem.h"
 #include "xiaokou_peripherals.h"
 
 namespace {
@@ -37,6 +41,8 @@ bool StartRobotAction(ActionId id) {
     if (!Head().started() || xk::motion::action_def(id) == nullptr) {
         return false;
     }
+    Head().MarkManualOverride(4000);
+    xk::hal::esp::ServoSubsystem::Instance().MarkManualOverride(4000);
     return Head().StartAction(id);
 }
 
@@ -70,15 +76,22 @@ std::string HeadStatusText() {
     const HeadStatus status = Head().Status();
     char face[16] = {"neutral"};
     XiaokouGetFaceExpression(face, sizeof(face));
-    char buffer[320] = {};
+    char brain_summary[192] = {};
+    XiaokouBrainGetSummary(brain_summary, sizeof(brain_summary));
+    XiaokouSensorSummary sensors{};
+    XiaokouGetSensorSummary(sensors);
+    char buffer[640] = {};
     std::snprintf(buffer, sizeof(buffer),
                   "head_online=%d pan=%.1f tilt=%.1f target=(%.1f,%.1f) action=%s "
-                  "running=%d expression=%s guard=%s torque=%s",
+                  "running=%d expression=%s guard=%s torque=%s | %s | "
+                  "presence=%d dist=%.2fm temp=%.1fC rh=%.0f%% lux=%.0f",
                   (status.pan_online && status.tilt_online) ? 1 : 0, status.pan_deg,
                   status.tilt_deg, status.pan_target_deg, status.tilt_target_deg,
                   xk::motion::action_id(status.action), status.action_running ? 1 : 0, face,
                   status.protecting ? "protecting" : "idle",
-                  status.torque_enabled ? "enabled" : "free");
+                  status.torque_enabled ? "enabled" : "free", brain_summary,
+                  sensors.radar_present ? 1 : 0, sensors.radar_distance_m, sensors.temp_c,
+                  sensors.rh_pct, sensors.lux);
     return std::string(buffer);
 }
 
@@ -138,6 +151,7 @@ void RegisterXiaokouRobotTools() {
                     if (!status.bus_ready) {
                         return std::unexpected("head servo bus not ready");
                     }
+                    Head().MarkManualOverride(4000);
                     Head().MovePose(pan, tilt, 500);
                     ESP_LOGI(kTag, "tool look direction=%s pan=%.1f tilt=%.1f", label, pan, tilt);
                     char reply[96] = {};
@@ -187,14 +201,36 @@ void RegisterXiaokouRobotTools() {
                     if (!xk::face::expression_from_id(emotion, expression)) {
                         return std::unexpected("unknown emotion: " + emotion);
                     }
-                    XiaokouRequestFaceExpression(xk::face::expression_id(expression));
+                    XiaokouSetManualFaceExpression(xk::face::expression_id(expression), 4000);
+                    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                    XiaokouEventBus().publish(xk::Event::llm_emotion(expression, 1.0f, now_ms));
                     ESP_LOGI(kTag, "tool set_emotion=%s", xk::face::expression_id(expression));
                     return std::string("expression set to ") + xk::face::expression_id(expression);
                 });
 
+    mcp.AddTool("self.robot.sleep",
+                "Put XiaoKou into sleeping / nap state (droop head, dim lights, sleepy face). "
+                "中文：睡觉/打盹/休息/晚安.",
+                PropertyList(), [](const PropertyList&) -> ToolResult {
+                    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                    XiaokouEventBus().publish(xk::Event::brain_command(
+                        xk::BrainCommandKind::Sleep, Expression::Sleepy, "", now_ms));
+                    return std::string("going to sleep");
+                });
+
+    mcp.AddTool("self.robot.wake",
+                "Wake XiaoKou up from sleeping state and return to alert idle pose. "
+                "中文：醒醒/起床/唤醒.",
+                PropertyList(), [](const PropertyList&) -> ToolResult {
+                    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                    XiaokouEventBus().publish(xk::Event::brain_command(
+                        xk::BrainCommandKind::Wake, Expression::Neutral, "", now_ms));
+                    return std::string("waking up");
+                });
+
     mcp.AddTool("self.robot.get_status",
-                "Read the robot head/arm motion status and current expression. "
-                "中文：查询头部/手臂状态和当前表情.",
+                "Read the robot head/arm motion, 5D mood, sensor readings and current expression. "
+                "中文：查询头部/手臂/情绪/温湿度和人感状态.",
                 PropertyList(), [](const PropertyList&) -> ToolResult { return HeadStatusText(); });
 
     esp_console_cmd_t command = {};
@@ -208,6 +244,6 @@ void RegisterXiaokouRobotTools() {
     }
 
     ESP_LOGI(kTag,
-             "registered 8 self.robot.* MCP tools: look,nod,shake_head,wave,stretch,home,"
-             "set_emotion,get_status");
+             "registered 10 self.robot.* MCP tools: look,nod,shake_head,wave,stretch,home,"
+             "set_emotion,sleep,wake,get_status");
 }

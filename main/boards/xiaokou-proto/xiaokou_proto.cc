@@ -2,7 +2,10 @@
 #include "button.h"
 #include "codecs/no_audio_codec.h"
 #include "config.h"
+#include "display.h"
+#include "led/led.h"
 #include "wifi_board.h"
+#include "xiaokou_brain.h"
 #include "xiaokou_peripherals.h"
 #include "xiaokou_robot_mcp.h"
 
@@ -13,6 +16,8 @@
 #include "xiaokou_hal_esp/head_subsystem.h"
 
 #include "xiaokou_core/audio/acoustic_probe.h"
+#include "xiaokou_core/effects/sfx_synth.h"
+#include "xiaokou_core/events/event_bus.h"
 #include "xiaokou_hal_esp/servo_subsystem.h"
 
 #include <algorithm>
@@ -20,6 +25,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -116,19 +123,86 @@ public:
         return err;
     }
 
+    void EnableOutput(bool enable) override {
+        std::lock_guard<std::mutex> ctrl_lock(output_ctrl_mutex_);
+        if (!enable && sfx_playing_.load()) {
+            return;
+        }
+        NoAudioCodecSimplex::EnableOutput(enable);
+    }
+
+    bool PlaySfx(xk::effects::SfxId id) {
+        std::lock_guard<std::mutex> lock(sfx_mutex_);
+        xk::effects::SfxSynthesizer synth;
+        if (!synth.start(id, kSpeakerSampleRate, 0.55f)) {
+            return false;
+        }
+        auto& audio_service = Application::GetInstance().GetAudioService();
+        if (!audio_service.IsPlaybackIdle()) {
+            return false;
+        }
+        bool was_enabled = false;
+        {
+            std::lock_guard<std::mutex> ctrl_lock(output_ctrl_mutex_);
+            was_enabled = output_enabled_;
+            sfx_playing_.store(true);
+            if (!was_enabled) {
+                NoAudioCodecSimplex::EnableOutput(true);
+            }
+        }
+        std::array<int16_t, 480> chunk{};
+        while (true) {
+            const size_t n = synth.render(chunk.data(), chunk.size());
+            if (n == 0) {
+                break;
+            }
+            NoAudioCodecSimplex::Write(chunk.data(), static_cast<int>(n));
+        }
+        {
+            std::lock_guard<std::mutex> ctrl_lock(output_ctrl_mutex_);
+            sfx_playing_.store(false);
+            if (!was_enabled && output_enabled_ && audio_service.IsPlaybackIdle()) {
+                NoAudioCodecSimplex::EnableOutput(false);
+            }
+        }
+        return true;
+    }
+
 private:
     std::array<std::array<int32_t, 2>, AUDIO_CODEC_DMA_FRAME_NUM> stereo_buffer_{};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> sfx_playing_{false};
+    std::mutex sfx_mutex_{};
+    std::mutex output_ctrl_mutex_{};
+    int64_t last_tts_rms_us_{0};
     int peak_left_ = 0;
     int peak_right_ = 0;
     int measured_samples_ = 0;
 
     int Write(const int16_t* data, int samples) override {
         const int64_t stop_us = g_listen_stop_us.exchange(-1);
+        const int64_t now_us = esp_timer_get_time();
         if (stop_us >= 0) {
-            const int64_t now_us = esp_timer_get_time();
             ESP_LOGI(kTag, "reply audio latency=%.1f ms (listen stop -> first PCM write)",
                      static_cast<double>(now_us - stop_us) / 1000.0);
+        }
+        if (!sfx_playing_.load() && data != nullptr && samples > 0 &&
+            (now_us - last_tts_rms_us_) >= 50'000) {
+            last_tts_rms_us_ = now_us;
+            double sum_sq = 0.0;
+            const int step = std::max(1, samples / 64);
+            int count = 0;
+            for (int i = 0; i < samples; i += step) {
+                const double s = static_cast<double>(data[i]) / 32768.0;
+                sum_sq += s * s;
+                ++count;
+            }
+            const float rms =
+                count > 0 ? std::clamp(static_cast<float>(std::sqrt(sum_sq / count) * 3.2),
+                                       0.0f, 1.0f)
+                          : 0.0f;
+            XiaokouEventBus().publish(
+                xk::Event::tts_audio_level(rms, static_cast<uint32_t>(now_us / 1000)));
         }
         return NoAudioCodecSimplex::Write(data, samples);
     }
@@ -172,6 +246,55 @@ private:
     }
 };
 
+class XiaokouProtoDisplay final : public NoDisplay {
+public:
+    bool SetEmotion(const char* emotion) override {
+        if (emotion == nullptr || emotion[0] == '\0') {
+            return false;
+        }
+        const auto state = Application::GetInstance().GetDeviceState();
+        if (state == kDeviceStateWifiConfiguring || state == kDeviceStateActivating ||
+            state == kDeviceStateStarting) {
+            return false;
+        }
+        xk::face::Expression expr{};
+        if (!xk::llm_emotion_from_tag(emotion, expr)) {
+            return false;
+        }
+        if (std::strcmp(emotion, "neutral") == 0 && state != kDeviceStateSpeaking) {
+            return false;
+        }
+        const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        XiaokouEventBus().publish(xk::Event::llm_emotion(expr, 1.0f, now_ms));
+        return true;
+    }
+};
+
+class XiaokouProtoLed final : public Led {
+public:
+    void OnStateChanged() override {
+        const auto state = Application::GetInstance().GetDeviceState();
+        xk::VoiceState vs = xk::VoiceState::Idle;
+        switch (state) {
+            case kDeviceStateConnecting:
+                vs = xk::VoiceState::Connecting;
+                break;
+            case kDeviceStateListening:
+                vs = xk::VoiceState::Listening;
+                break;
+            case kDeviceStateSpeaking:
+            case kDeviceStateNotifying:
+                vs = xk::VoiceState::Speaking;
+                break;
+            default:
+                vs = xk::VoiceState::Idle;
+                break;
+        }
+        const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        XiaokouEventBus().publish(xk::Event::voice_state(vs, now_ms));
+    }
+};
+
 class XiaokouProto : public WifiBoard {
 public:
     XiaokouProto() {
@@ -179,7 +302,13 @@ public:
             auto& app = Application::GetInstance();
             const auto state = app.GetDeviceState();
             if (state == kDeviceStateIdle || state == kDeviceStateNotifying) {
-                app.StartListening();
+                if (state == kDeviceStateIdle && !XiaokouBrainIsNetworkOnline()) {
+                    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                    XiaokouEventBus().publish(
+                        xk::Event::wake_word(xk::WakeSource::Button, "boot_offline", now_ms));
+                } else {
+                    app.StartListening();
+                }
             } else if (state == kDeviceStateListening) {
                 GetAudioCodec()->MarkListenStop();
                 app.StopListening();
@@ -215,8 +344,13 @@ public:
         head_config.baud_rate = kScsBaudRate;
         head.SetExpressionSink(
             [](const char* expression_id) { XiaokouRequestFaceExpression(expression_id); });
+        head.SetGuardEventSink([](bool grabbed, float peak_load) {
+            const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+            XiaokouEventBus().publish(xk::Event::head_grab(grabbed, peak_load, now_ms));
+        });
         const esp_err_t head_err = head.Start(head_config);
         RegisterXiaokouRobotTools();
+        StartXiaokouBrain();
 
         if (servo_err != ESP_OK) {
             ESP_LOGE(kTag, "servo subsystem start failed: %s", esp_err_to_name(servo_err));
@@ -228,13 +362,38 @@ public:
         }
     }
 
+    Display* GetDisplay() override {
+        static XiaokouProtoDisplay display;
+        return &display;
+    }
+
+    Led* GetLed() override {
+        static XiaokouProtoLed led;
+        return &led;
+    }
+
+    void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback(
+            [cb = std::move(callback)](NetworkEvent event, const std::string& data) {
+                const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                if (event == NetworkEvent::Connected) {
+                    XiaokouEventBus().publish(xk::Event::network_state(true, now_ms));
+                } else if (event == NetworkEvent::Disconnected ||
+                           event == NetworkEvent::WifiConfigModeEnter) {
+                    XiaokouEventBus().publish(xk::Event::network_state(false, now_ms));
+                }
+                if (cb) {
+                    cb(event, data);
+                }
+            });
+    }
+
     XiaokouProtoAudioCodec* GetAudioCodec() override {
         static XiaokouProtoAudioCodec codec;
         return &codec;
     }
 
 private:
-    // Board::GetDisplay() supplies NoDisplay and logs text prompts to the USB console.
     Button boot_button_{kBootButton, false, 2000};
     Button mute_button_{kMuteButton};
 };
@@ -247,6 +406,14 @@ esp_err_t XiaokouAudioTone16Bit(int freq_hz, int duration_ms, int volume) {
         return ESP_ERR_INVALID_STATE;
     }
     return codec->PlayTone16Bit(freq_hz, duration_ms, volume);
+}
+
+bool XiaokouCodecPlaySfx(xk::effects::SfxId id) {
+    auto* codec = static_cast<XiaokouProtoAudioCodec*>(Board::GetInstance().GetAudioCodec());
+    if (codec == nullptr) {
+        return false;
+    }
+    return codec->PlaySfx(id);
 }
 
 DECLARE_BOARD(XiaokouProto);

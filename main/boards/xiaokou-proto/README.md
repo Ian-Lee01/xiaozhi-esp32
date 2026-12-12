@@ -133,3 +133,20 @@ set_emotion / get_status`。回调在应用主任务执行，均为非阻塞：�
 另外，短按 `BOOT` 结束录音后，回复的第一帧 PCM 写入 I²S 时会打印
 `XiaokouProto: reply audio latency=... ms (listen stop -> first PCM write)`，
 可直接作为 M2 验收“首包语音到达响应”的测量值。
+
+## M5 宠物大脑与离线存活
+
+`xiaokou_brain.cc` 在 Core 1 上运行 20 Hz `xk_brain` 任务与 Core 0 `xk_sfx` 本地提示音任务，将触控、雷达、手势/光照、头部保护、`DeviceState` 语音状态与云端 `SetEmotion` 统一经 `xk::EventBus` 接入 `PetBrain`：
+
+- **5 维情绪与持久化**：NVS 命名空间 `xk_brain` 节流持久化长期亲密度 `affection`，其余情绪随时间自然回落；暗光环境加速困倦。
+- **聆听安静模式**：进入 `Listening` / `Connecting` 时挂起头部与双臂舵机（立即断波 MG90S PWM `out=off`）并静默振动马达，消除近场麦克风噪声干扰。
+- **断网离线存活 + 困惑“咿呀声”**：断网状态下保持本地呼吸、眨眼、雷达眼领头 200ms 追踪及触摸/敲桌反应；此时短按 `BOOT` 触发 `WakeWordEvent` 进入 `OfflineConfused`（困惑表情 + `?` 图标 + 琥珀色交替灯效 `max<=76` + 470 ms 本地合成双音节“咿呀声”），2.6 s 后自动回 `Idle`。
+
+| 串口命令 / MCP | 用途 |
+| --- | --- |
+| `mood dump \| set <dim> <val> \| save \| reset` | 读取、临时修改或持久化/重置 5 维情绪状态 |
+| `event <knock\|touch\|person\|gesture\|imu\|grab\|release\|voice\|wake\|net\|sleep\|wake_cmd> ...` | 向 `xk::EventBus` 注入合成事件验证联动 |
+| `brain status \| sleep \| wake \| quiet <on\|off> \| net <online\|offline> \| sfx <id> \| selftest` | 查询完整大脑状态、切换模式、试播本地合成音效或运行 8 项自检 |
+| `self.robot.sleep` / `self.robot.wake` / `self.robot.get_status` | M5 新增睡眠/唤醒工具，`get_status` 同步返回情绪与传感器摘要（工具总数 10 个） |
+
+固件烧录后可使用仓库根目录 `python tools/hil/brain_hil_test.py --port COM6` 执行 M5 自动化串口 HIL（验收记录见 `docs/15-M5验收记录.md`）。
