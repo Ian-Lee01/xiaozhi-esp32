@@ -150,13 +150,6 @@ void XiaokouScreen::SetBrightnessImpl(uint8_t value) {
     }
     ledc_set_duty_and_update(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_3, 1023 * value / 100, 0);
 }
-bool XiaokouScreen::SetEmotion(const char* emotion) {
-    Expression e{};
-    if (!emotion || !expression_from_id(emotion, e))
-        return false;
-    XiaokouRequestFaceExpression(expression_id(e));
-    return true;
-}
 void XiaokouScreen::Playback(const int16_t* pcm, int count) {
     int peak = 0;
     for (int i = 0; i < count; i++)
@@ -192,14 +185,12 @@ void XiaokouScreen::PollTouch() {
         ESP_LOGI(kTag, "up %d,%d", x_, y_);
     }
 }
-void XiaokouScreen::Update(FaceEngine& engine, Expression requested, float gaze, float dt) {
+void XiaokouScreen::Update(FaceEngine& engine, float dt) {
     PollTouch();
-    engine.set_gaze(pressed_ ? 2.f * x_ / W - 1 : gaze, pressed_ ? 1 - 2.f * y_ / H : 0);
-    auto state = Application::GetInstance().GetDeviceState();
-    engine.set_expression(state == kDeviceStateSpeaking    ? Expression::Speaking
-                          : state == kDeviceStateListening ? Expression::Listening
-                                                           : requested);
-    engine.set_audio_level(std::min(1.f, peak_.exchange(0) / 14000.f));
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking) {
+        engine.set_expression(Expression::Speaking);
+        engine.set_audio_level(std::min(1.f, peak_.exchange(0) / 14000.f));
+    }
     engine.update(dt);
     if (frames_) {
         ScreenFrame next{engine.frame(), pressed_ ? x_ : -1, y_};

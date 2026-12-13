@@ -16,7 +16,7 @@ public:
     esp_err_t Start(i2c_master_bus_handle_t bus);
     bool SetEmotion(const char* emotion) override;
     void Playback(const int16_t* pcm, int count);
-    void Update(xk::face::FaceEngine& engine, xk::face::Expression requested, float gaze, float dt);
+    void Update(xk::face::FaceEngine& engine, float dt);
     void Diagnostics(std::string_view mode);
 
 private:
