@@ -33,4 +33,12 @@ inline constexpr gpio_num_t kTouchChin = GPIO_NUM_14;
 inline constexpr gpio_num_t kAmbientLed = GPIO_NUM_48;
 inline constexpr gpio_num_t kVibrationPwm = GPIO_NUM_8;
 
+inline constexpr gpio_num_t kLcdDc = GPIO_NUM_9;
+inline constexpr gpio_num_t kLcdCs = GPIO_NUM_10;
+inline constexpr gpio_num_t kLcdData = GPIO_NUM_11;
+inline constexpr gpio_num_t kLcdClock = GPIO_NUM_12;
+inline constexpr gpio_num_t kLcdReset = GPIO_NUM_13;
+inline constexpr gpio_num_t kLcdBacklight = GPIO_NUM_21;
+inline constexpr gpio_num_t kTouchIrq = GPIO_NUM_38;
+
 #endif

@@ -5,6 +5,7 @@
 #include "wifi_board.h"
 #include "xiaokou_peripherals.h"
 #include "xiaokou_robot_mcp.h"
+#include "xiaokou_screen.h"
 
 #include <driver/i2s_std.h>
 #include <esp_log.h>
@@ -130,6 +131,7 @@ private:
             ESP_LOGI(kTag, "reply audio latency=%.1f ms (listen stop -> first PCM write)",
                      static_cast<double>(now_us - stop_us) / 1000.0);
         }
+        XiaokouScreen::Instance().Playback(data, samples);
         return NoAudioCodecSimplex::Write(data, samples);
     }
 
@@ -233,8 +235,10 @@ public:
         return &codec;
     }
 
+    Display* GetDisplay() override { return &XiaokouScreen::Instance(); }
+    Backlight* GetBacklight() override { return &XiaokouScreen::Instance(); }
+
 private:
-    // Board::GetDisplay() supplies NoDisplay and logs text prompts to the USB console.
     Button boot_button_{kBootButton, false, 2000};
     Button mute_button_{kMuteButton};
 };

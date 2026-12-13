@@ -8,6 +8,7 @@
 #include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_core/face/face_engine.h"
 #include "xiaokou_hal_esp/peripherals.h"
+#include "xiaokou_screen.h"
 
 #include <driver/ledc.h>
 #include <esp_console.h>
@@ -217,6 +218,7 @@ public:
             ReportInit("AHT20", aht_.attach(i2c_bus_));
         }
 
+        ReportInit("ST7789", XiaokouScreen::Instance().Start(i2c_bus_));
         ReportInit("WS2812B", InitStrip());
         const esp_err_t vibe_err = InitVibe();
         ReportInit("vibration", vibe_err);
@@ -235,7 +237,8 @@ public:
         Register("led", "test [red|green|blue|white] | off", "Test the eight WS2812B pixels",
                  &LedCommand);
         Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
-        Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
+        Register("face", "dump | qr | still | live | full | pwm | <expression-id>",
+                 "Vector eyes and QR preview", &FaceCommand);
         Register("audio", "status | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
                  "Inspect the audio path and verify speaker output with the microphones",
                  &AudioCommand);
@@ -254,14 +257,7 @@ public:
     /** @brief Latest applied expression snapshot (thread-safe). */
     FaceStatus CurrentFace() {
         const std::lock_guard<std::mutex> lock(readings_mutex_);
-        FaceStatus status{};
-        status.expression = face_expression_;
-        std::snprintf(status.expression_id, sizeof(status.expression_id), "%s",
-                      face_expression_id_);
-        const auto& frame = face_.frame();
-        status.lid_tilt_deg = frame.eyes[0].lid_tilt_deg;
-        status.overlay = frame.overlay;
-        return status;
+        return face_status_;
     }
 
 private:
@@ -324,23 +320,16 @@ private:
                 }
             }
             const auto track = tracker_.track(now_ms);
-            face_.set_gaze(track.gaze_x, 0.0f);
-            face_.update((now - previous) / 1'000'000.0f);
-            previous = now;
 
             const int requested_expression = face_request_.exchange(-1);
             if (requested_expression >= 0) {
-                const auto expression = static_cast<face::Expression>(requested_expression);
-                face_.set_expression(expression);
-                {
-                    const std::lock_guard<std::mutex> lock(readings_mutex_);
-                    face_expression_ = expression;
-                    std::snprintf(face_expression_id_, sizeof(face_expression_id_), "%s",
-                                  face::expression_id(expression));
-                }
-                ESP_LOGI(kTag, "face expression=%s", face::expression_id(expression));
+                face_expression_ = static_cast<face::Expression>(requested_expression);
+                ESP_LOGI(kTag, "face expression=%s", face::expression_id(face_expression_));
             }
 
+            XiaokouScreen::Instance().Update(face_, face_expression_, track.gaze_x,
+                                             (now - previous) / 1'000'000.0f);
+            previous = now;
             PollOutputs(now);
             if (calibrate_.exchange(false)) {
                 touch_.calibrate();
@@ -362,6 +351,11 @@ private:
             {
                 const std::lock_guard<std::mutex> lock(readings_mutex_);
                 const auto& face_frame = face_.frame();
+                face_status_.expression = face_frame.expression;
+                std::snprintf(face_status_.expression_id, sizeof(face_status_.expression_id), "%s",
+                              face::expression_id(face_frame.expression));
+                face_status_.lid_tilt_deg = face_frame.eyes[0].lid_tilt_deg;
+                face_status_.overlay = face_frame.overlay;
                 readings_ = {radar_.report(),
                              track,
                              radar_.rx_bytes(),
@@ -644,6 +638,7 @@ private:
     static int FaceCommand(void* context, int argc, char** argv) {
         auto& self = *static_cast<Peripherals*>(context);
         if (argc >= 2 && std::strcmp(argv[1], "dump") == 0) {
+            XiaokouScreen::Instance().Diagnostics("dump");
             const FaceStatus status = self.CurrentFace();
             std::printf("[face] expression=%s name=%s lid_tilt=%.1fdeg overlay=%s\n",
                         status.expression_id, face::expression_name(status.expression),
@@ -651,6 +646,12 @@ private:
             return 0;
         }
         if (argc >= 2) {
+            const std::string_view mode = argv[1];
+            if (mode == "qr" || mode == "still" || mode == "live" || mode == "full" ||
+                mode == "pwm") {
+                XiaokouScreen::Instance().Diagnostics(mode);
+                return 0;
+            }
             face::Expression expression{};
             if (!face::expression_from_id(argv[1], expression)) {
                 std::puts(
@@ -839,7 +840,7 @@ private:
     std::atomic<bool> i2c_scan_{false};
     std::atomic<int> face_request_{-1};
     face::Expression face_expression_{face::Expression::Neutral};
-    char face_expression_id_[16]{"neutral"};
+    FaceStatus face_status_{};
     int64_t radar_probe_until_us_{};
     int64_t radar_bias_until_us_{};
     unsigned scan_address_{};
@@ -855,7 +856,22 @@ Peripherals* g_peripherals = nullptr;
 void StartXiaokouPeripherals() {
     static Peripherals peripherals;
     g_peripherals = &peripherals;
-    peripherals.Start();
+    // Allocate sensor, RMT and SPI interrupts on CPU 1. CPU 0 must still
+    // have interrupt slots for Wi-Fi, I2S and TLS after board construction.
+    auto ready = xSemaphoreCreateBinary();
+    if (!ready || xTaskCreatePinnedToCore(
+                      [](void* arg) {
+                          peripherals.Start();
+                          xSemaphoreGive(static_cast<SemaphoreHandle_t>(arg));
+                          vTaskDelete(nullptr);
+                      },
+                      "xk_init", 6144, ready, 4, nullptr, 1) != pdPASS) {
+        ESP_LOGE(kTag, "peripheral init task unavailable");
+    } else {
+        xSemaphoreTake(ready, portMAX_DELAY);
+    }
+    if (ready)
+        vSemaphoreDelete(ready);
 }
 
 void XiaokouRequestFaceExpression(const char* expression_id) {
