@@ -1,9 +1,11 @@
 # XiaoKou Prototype
 
-`xiaokou-proto` 是小叩 M2-A 的无屏 Wi-Fi 语音板型，适配 ESP32-S3 N16R8（16 MB Flash、8 MB Octal PSRAM）。使用原生 `USB` 口供电、烧录和查看日志。
+`xiaokou-proto` 是小叩 M2-B 触屏 Wi-Fi 语音板型，适配 ESP32-S3 N16R8（16 MB Flash、8 MB Octal PSRAM）。使用原生 `USB` 口供电、烧录和查看日志。
 
 | 模块 | 接线 |
 | --- | --- |
+| ST7789P3 | 240×280，Y 偏移 20。DC/CS/MOSI/SCLK/RESET 依次为 GPIO9/10/11/12/13。GPIO21 经 S8050 驱动背光，LEDK 禁止直连 GPIO。常亮接法见主仓库接线指南 S08。 |
+| CST816T | I²C 0x15，SDA/SCL 共享 GPIO17/18，INT 接 GPIO38，复用 GPIO13 复位。 |
 | 双 INMP441 | 3.3 V，两个麦克风共享 `WS=GPIO4`、`SCK=GPIO5`、`SD=GPIO6`。左麦 `L/R` 接 GND，右麦 `L/R` 接 3.3 V。 |
 | MAX98357A | 外部 5 V，`DIN=GPIO7`、`BCLK=GPIO15`、`LRC=GPIO16`。喇叭连接功放的两个输出端。 |
 | 双臂 MG90S（M3-A） | 外部 5 V 电源轨（与开发板共地）：左臂信号 `GPIO47`、右臂信号 `GPIO46`；舵机红线接 `5V`、棕/黑线接 `GND`，信号线（橙/黄）接对应 GPIO。`GPIO46` 是 strapping 引脚，上电瞬间勿强驱动。 |
@@ -22,6 +24,14 @@ idf.py -p COM6 flash monitor
 ```
 
 合并镜像为 `build/merged-binary.bin`，烧录起始地址为 Flash `0x0`。自动下载失败时，按住 `BOOT`、轻按并松开 `RST`、松开 `BOOT`，然后检查下载模式下的 COM 号。烧录校验通过后若设备停在下载模式，松开 `BOOT` 并轻按 `RST` 启动固件。
+
+## M2-B 屏幕联调
+
+- 启动时检查 `XkScreen: CST816 ID` 和 `240x280 flushed eyes`。用 `face happy`、`face neutral` 切换表情。触屏拖动控制视线并显示黄色指环，松开后恢复雷达跟随。聆听、说话期间临时覆盖表情，眼高和亮度由输出 PCM 峰值驱动。
+- 两次执行 `face dump` 比较 `frames` 和 `touch_samples`。传输计数只能确认 SPI 已发送。肉眼核对居中、颜色、眨眼和滑动残影。
+- `face qr` 预览测试热点 `XiaoKou-Test` 的二维码 10 秒，不启动热点。正式配网显示当前开放热点的 Wi-Fi 二维码，扫码加入后按手机弹窗或串口提示打开配置页。
+- `face still` 暂停待机画面 30 秒，`face live` 恢复。用 `face full` 将 GPIO21 置为恒高，`face pwm` 切到 75% PWM。这两项诊断不写入 NVS。常亮接地接法不支持调光。
+- 屏幕任务从长度为 1 的队列取最新表情帧，在 120×140 画布上光栅化，放大两倍后分条发送 RGB565。背光用 LEDC timer 2 / channel 3，SPI 中断分配到 CPU 1。
 
 ## 联调
 
@@ -77,7 +87,7 @@ APDS-9960 的 `INT` 悬空。`PS` 焊桥开路的模块需把红外发射灯电�
 `enter` 和 `exit` 分别显示接近进入阈值和手势退出阈值。
 
 雷达在前方 0.3–3 m 内优先选最近目标，靠坐标持续跟随。候选持续 400 ms 比当前目标近至少
-0.3 m 时切换。短时丢失保留视线 350 ms，随后矢量眼睛回中。无屏原型可从
+0.3 m 时切换。短时丢失保留视线 350 ms，随后矢量眼睛回中。也可从
 `gaze_x` 和 `eye_cx` 读取眼睛引擎的输出。
 
 ## M3-B 头部 SCS0009 总线与 MCP 动作工具
@@ -125,7 +135,7 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 | `imu wake on\|off` | 切换敲桌进入语音聆听 |
 | `radar dump`、`radar track on\|off` | 查看眼头跟随数据和切换自主头部跟随 |
 | `audio doa` | 双麦方向、时延、置信度和帧数 |
-| `event knock\|picked_up\|shaken\|fallen` | 注入本地反射 |
+| `imu inject knock\|picked_up\|shaken\|fallen` | 注入本地反射 |
 
 眼睛目标领先舵机约 200 ms。头部手动动作、扭矩与保护优先。有效的雷达目标优先于声音粗定位。台架验收记录在主仓库的 `docs/15-M4-B验收记录.md`。
 
@@ -149,3 +159,20 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 另外，短按 `BOOT` 结束录音后，回复的第一帧 PCM 写入 I²S 时会打印
 `XiaokouProto: reply audio latency=... ms (listen stop -> first PCM write)`，
 可直接作为 M2 验收“首包语音到达响应”的测量值。
+
+## M5 宠物大脑与离线存活
+
+`xiaokou_brain.cc` 在 Core 1 上运行 20 Hz `xk_brain` 任务与 Core 0 `xk_sfx` 本地提示音任务，将触控、雷达、手势/光照、头部保护、`DeviceState` 语音状态与云端 `SetEmotion` 统一经 `xk::EventBus` 接入 `PetBrain`：
+
+- **5 维情绪与持久化**：NVS 命名空间 `xk_brain` 节流持久化长期亲密度 `affection`，其余情绪随时间自然回落；暗光环境加速困倦。
+- **聆听安静模式**：进入 `Listening` / `Connecting` 时挂起头部与双臂舵机（立即断波 MG90S PWM `out=off`）并静默振动马达，消除近场麦克风噪声干扰。
+- **断网离线存活 + 困惑“咿呀声”**：断网状态下保持本地呼吸、眨眼、雷达眼领头 200ms 追踪及触摸/敲桌反应；此时短按 `BOOT` 触发 `WakeWordEvent` 进入 `OfflineConfused`（困惑表情 + `?` 图标 + 琥珀色交替灯效 `max<=76` + 470 ms 本地合成双音节“咿呀声”），2.6 s 后自动回 `Idle`。
+
+| 串口命令 / MCP | 用途 |
+| --- | --- |
+| `mood dump \| set <dim> <val> \| save \| reset` | 读取、临时修改或持久化/重置 5 维情绪状态 |
+| `event <knock\|touch\|person\|gesture\|imu\|grab\|release\|voice\|wake\|net\|sleep\|wake_cmd> ...` | 向 `xk::EventBus` 注入合成事件验证联动 |
+| `brain status \| sleep \| wake \| quiet <on\|off> \| net <online\|offline> \| sfx <id> \| selftest` | 查询完整大脑状态、切换模式、试播本地合成音效或运行 8 项自检 |
+| `self.robot.sleep` / `self.robot.wake` / `self.robot.get_status` | M5 新增睡眠/唤醒工具，`get_status` 同步返回情绪与传感器摘要（工具总数 10 个） |
+
+固件烧录后可使用仓库根目录 `python tools/hil/brain_hil_test.py --port COM6` 执行 M5 自动化串口 HIL（验收记录见 `docs/15-M5验收记录.md`）。

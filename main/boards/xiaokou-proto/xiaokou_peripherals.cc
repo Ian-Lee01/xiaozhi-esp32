@@ -5,12 +5,15 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "config.h"
+#include "xiaokou_brain.h"
 #include "xiaokou_core/audio/acoustic_probe.h"
+#include "xiaokou_core/events/event_bus.h"
 #include "xiaokou_core/face/face_engine.h"
 #include "xiaokou_core/sensors/attention.h"
 #include "xiaokou_hal_esp/bmi270.h"
 #include "xiaokou_hal_esp/head_subsystem.h"
 #include "xiaokou_hal_esp/peripherals.h"
+#include "xiaokou_screen.h"
 
 #include <driver/ledc.h>
 #include <esp_console.h>
@@ -49,6 +52,7 @@ constexpr ledc_channel_t kVibeChannel = LEDC_CHANNEL_2;
 constexpr ledc_timer_t kVibeTimer = LEDC_TIMER_1;
 constexpr const char* kTouchNames[] = {"head", "back", "chin"};
 constexpr int64_t kKnockCooldownUs = 1'500'000;
+constexpr int64_t kVibeSettleUs = 150'000;
 constexpr int64_t kDoaHoldUs = 650'000;
 
 enum class LedTest { None, Off, Red, Green, Blue, White };
@@ -244,11 +248,11 @@ void QuiesceAudioPowerTimer(AudioCodec* codec) {
 class Peripherals {
 public:
     void Start() {
+        InitHardware();
         stereo_queue_ = xQueueCreate(1, sizeof(XiaokouStereoFrame));
         if (stereo_queue_ == nullptr) {
             ReportInit("DOA queue", ESP_ERR_NO_MEM);
         }
-        // Allocate peripheral interrupts on core 1, leaving core 0 inputs for Wi-Fi/TLS.
         if (xTaskCreatePinnedToCore(&Task, "xk_sensors", 6144, this, 4, nullptr, 1) != pdPASS) {
             ESP_LOGE(kTag, "sensor task could not be created");
             return;
@@ -256,10 +260,8 @@ public:
 
         Register("radar", "dump | probe | track on|off", "LD2450 and eye/head tracking",
                  &RadarCommand);
-        Register("imu", "dump | irq | sensitivity N | wake on|off", "BMI270 sample and INT1",
-                 &ImuCommand);
-        Register("event", "knock | picked_up | shaken | fallen",
-                 "Exercise the local reflex from the console", &EventCommand);
+        Register("imu", "dump | irq | sensitivity N | wake on|off | inject EVENT",
+                 "BMI270 sample, INT1 and local reflex", &ImuCommand);
         Register("i2c", "scan", "Scan the prototype I2C bus", &I2cCommand);
         Register("sensors", "dump", "APDS-9960, AHT20 and touch readings", &SensorsCommand);
         Register("touch", "dump | calibrate", "Read or calibrate the three touch pads",
@@ -267,7 +269,8 @@ public:
         Register("led", "test [red|green|blue|white] | off", "Test the eight WS2812B pixels",
                  &LedCommand);
         Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
-        Register("face", "dump | <expression-id>", "Vector face expression (M3-B)", &FaceCommand);
+        Register("face", "dump | qr | still | live | full | pwm | <expression-id>",
+                 "Vector eyes and QR preview", &FaceCommand);
         Register("audio", "status | doa | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
                  "Inspect the audio path and verify speaker output with the microphones",
                  &AudioCommand);
@@ -286,16 +289,6 @@ public:
         clear_doa_.store(true);
     }
 
-    /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
-    void RequestExpression(const char* expression_id) {
-        face::Expression expression{};
-        if (!face::expression_from_id(expression_id, expression)) {
-            ESP_LOGW(kTag, "face: unknown expression '%s'", expression_id);
-            return;
-        }
-        face_request_.store(static_cast<int>(expression));
-    }
-
     /** @brief Latest applied expression snapshot (thread-safe). */
     FaceStatus CurrentFace() {
         const auto data = Snapshot();
@@ -306,6 +299,95 @@ public:
         status.lid_tilt_deg = data.face_lid_tilt_deg;
         status.overlay = data.face_overlay;
         return status;
+    }
+
+    /** @brief Request a vector-face expression by ASCII id (consumed by PollLoop). */
+    void RequestExpression(const char* expression_id, uint32_t manual_hold_ms = 0) {
+        face::Expression expression{};
+        if (!face::expression_from_id(expression_id, expression)) {
+            ESP_LOGW(kTag, "face: unknown expression '%s'", expression_id);
+            return;
+        }
+        if (manual_hold_ms > 0) {
+            manual_face_until_us_.store(esp_timer_get_time() +
+                                        static_cast<int64_t>(manual_hold_ms) * 1000);
+        }
+        face_request_.store(static_cast<int>(expression));
+    }
+
+    void ApplyBrainFace(face::Expression expr, bool has_overlay_override,
+                        face::Overlay overlay_override, float overlay_level, float gaze_x,
+                        float gaze_y, float audio_level, float breath_level, bool trigger_blink) {
+        const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+        brain_face_.expression = expr;
+        brain_face_.has_overlay_override = has_overlay_override;
+        brain_face_.overlay_override = overlay_override;
+        brain_face_.overlay_level = overlay_level;
+        brain_face_.gaze_x = gaze_x;
+        brain_face_.gaze_y = gaze_y;
+        brain_face_.audio_level = audio_level;
+        brain_face_.breath_level = breath_level;
+        if (trigger_blink) {
+            brain_face_.blink_pending = true;
+        }
+        brain_face_.dirty = true;
+        brain_face_active_.store(true);
+    }
+
+    void ApplyBrainLed(const Rgb8* pixels, int count) {
+        if (pixels == nullptr || count <= 0) {
+            return;
+        }
+        const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+        const int n = std::min(count, kLedCount);
+        bool changed = !brain_led_valid_;
+        for (int i = 0; i < n; ++i) {
+            const Rgb8 safe{
+                static_cast<uint8_t>(std::min<uint8_t>(pixels[i].r, kMaxLedChannel)),
+                static_cast<uint8_t>(std::min<uint8_t>(pixels[i].g, kMaxLedChannel)),
+                static_cast<uint8_t>(std::min<uint8_t>(pixels[i].b, kMaxLedChannel)),
+            };
+            if (safe.r != brain_led_[i].r || safe.g != brain_led_[i].g ||
+                safe.b != brain_led_[i].b) {
+                changed = true;
+            }
+            brain_led_[i] = safe;
+        }
+        for (int i = n; i < kLedCount; ++i) {
+            brain_led_[i] = Rgb8{0, 0, 0};
+        }
+        brain_led_valid_ = true;
+        if (changed) {
+            brain_led_dirty_ = true;
+        }
+    }
+
+    void ApplyBrainVibe(float strength) {
+        const float s = std::clamp(strength, 0.0f, 1.0f);
+        const unsigned duty =
+            (s <= 0.01f) ? 0u : static_cast<unsigned>(std::clamp(45.0f + s * 210.0f, 0.0f, 255.0f));
+        const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+        if (duty != brain_vibe_duty_) {
+            brain_vibe_duty_ = duty;
+            brain_vibe_dirty_ = true;
+        }
+    }
+
+    XiaokouSensorSummary GetSensorSummary() {
+        const std::lock_guard<std::mutex> lock(readings_mutex_);
+        XiaokouSensorSummary out{};
+        out.radar_present = readings_.track.visible;
+        if (out.radar_present) {
+            const float x = readings_.track.position.x;
+            const float y = readings_.track.position.y;
+            out.radar_distance_m = std::sqrt(x * x + y * y);
+        }
+        out.aht_valid = readings_.aht.valid;
+        out.temp_c = readings_.aht.temperature_c;
+        out.rh_pct = readings_.aht.humidity_percent;
+        out.light_valid = readings_.apds.light_valid;
+        out.lux = readings_.apds.lux_estimate;
+        return out;
     }
 
 private:
@@ -331,6 +413,7 @@ private:
             ReportInit("AHT20", aht_.attach(i2c_bus_));
         }
 
+        ReportInit("ST7789", XiaokouScreen::Instance().Start(i2c_bus_));
         ReportInit("WS2812B", InitStrip());
         const esp_err_t vibe_err = InitVibe();
         ReportInit("vibration", vibe_err);
@@ -381,15 +464,52 @@ private:
 
     static void Task(void* arg) { static_cast<Peripherals*>(arg)->PollLoop(); }
 
+    bool IsManualFaceActive(int64_t now) const {
+        return now < manual_face_until_us_.load() ||
+               HeadSubsystem::Instance().IsManualOrSelftestActive();
+    }
+
+    void PollBrainFace() {
+        if (!brain_face_active_.load()) {
+            if (reflex_until_us_ != 0) {
+                reflex_until_us_ = 0;
+                face_.set_expression(face::Expression::Neutral);
+            }
+            return;
+        }
+        BrainFaceState output;
+        {
+            const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+            if (!brain_face_.dirty) {
+                return;
+            }
+            output = brain_face_;
+            brain_face_.blink_pending = false;
+            brain_face_.dirty = false;
+        }
+        reflex_until_us_ = 0;
+        face_.set_expression(output.expression);
+        if (output.has_overlay_override) {
+            face_.set_overlay_override(output.overlay_override, output.overlay_level);
+        } else if (face_.has_overlay_override()) {
+            face_.clear_overlay_override();
+        }
+        face_.set_gaze(output.gaze_x, output.gaze_y);
+        face_.set_audio_level(output.audio_level);
+        face_.set_breath_level(output.breath_level);
+        if (output.blink_pending) {
+            face_.force_blink();
+        }
+    }
+
     void PollLoop() {
-        InitHardware();
         TickType_t tick = xTaskGetTickCount();
         int64_t previous = esp_timer_get_time();
         while (true) {
             const int64_t now = esp_timer_get_time();
             const auto now_ms = static_cast<uint32_t>(now / 1000);
             PollOutputs(now);
-            PollTouch();
+            PollTouch(now, now_ms);
             PollImu(now);
             const int queued_event = reflex_request_.exchange(-1);
             if (queued_event >= 0) {
@@ -403,25 +523,36 @@ private:
                 }
             }
             const auto track = tracker_.track(now_ms);
-            const int64_t attention_us = esp_timer_get_time();
-            PollAttention(track, static_cast<uint32_t>(attention_us / 1000), attention_us);
+            PublishRadarToBus(track, now, now_ms);
 
+            const int64_t attention_us = esp_timer_get_time();
+            const bool manual_face = IsManualFaceActive(attention_us);
             const int requested_expression = face_request_.exchange(-1);
             if (requested_expression >= 0) {
                 const auto expression = static_cast<face::Expression>(requested_expression);
                 face_.set_expression(expression);
                 reflex_until_us_ = 0;
+                face_.clear_overlay_override();
                 ESP_LOGI(kTag, "face expression=%s", face::expression_id(expression));
-            } else if (reflex_until_us_ != 0 && now >= reflex_until_us_) {
-                reflex_until_us_ = 0;
-                face_.set_expression(face::Expression::Neutral);
+            } else if (!manual_face && attention_us >= reflex_until_us_) {
+                PollBrainFace();
             }
-            face_.update((attention_us - previous) / 1'000'000.0f);
+            PollAttention(track, static_cast<uint32_t>(attention_us / 1000), attention_us,
+                          !manual_face);
+            XiaokouScreen::Instance().Update(face_, (attention_us - previous) / 1'000'000.0f);
             previous = attention_us;
 
             GestureState gesture;
             if (apds_.poll(gesture) && gesture.direction != GestureDir::None) {
                 ESP_LOGI(kTag, "APDS-9960 gesture %s", GestureName(gesture.direction));
+                XiaokouEventBus().publish(
+                    Event::gesture(gesture.direction, gesture.proximity, gesture.lux, now_ms));
+                last_lux_pub_us_ = now;
+            } else if (apds_.data().light_valid && (now - last_lux_pub_us_) >= 2'000'000) {
+                last_lux_pub_us_ = now;
+                XiaokouEventBus().publish(Event::gesture(GestureDir::None,
+                                                         apds_.data().proximity / 255.0f,
+                                                         apds_.data().lux_estimate, now_ms));
             }
             aht_.poll();
             PollI2cScan();
@@ -463,7 +594,7 @@ private:
         }
     }
 
-    void PollTouch() {
+    void PollTouch(int64_t now_us, uint32_t now_ms) {
         if (calibrate_.exchange(false)) {
             touch_.calibrate();
         }
@@ -472,6 +603,7 @@ private:
         while (touch_.poll_event(event)) {
             const char* name = kTouchNames[static_cast<int>(event.zone)];
             ESP_LOGI(kTag, "touch %s %s", name, event.action == TouchAction::Down ? "down" : "up");
+            PublishTouchEdge(event, now_us, now_ms);
             if (event.action == TouchAction::Down) {
                 constexpr face::Expression expressions[]{
                     face::Expression::Happy, face::Expression::Angry, face::Expression::Love};
@@ -484,6 +616,7 @@ private:
                             face::expression_id(expression));
             }
         }
+        PublishTouchStrokes(now_us, now_ms);
     }
 
     void PollImu(int64_t now) {
@@ -518,8 +651,11 @@ private:
 
     void ApplyReflex(face::Expression expression, LedTest color) {
         const int64_t now = esp_timer_get_time();
-        face_.set_expression(expression);
-        reflex_until_us_ = now + 1'150'000;
+        if (!IsManualFaceActive(now)) {
+            face_.set_expression(expression);
+            face_.clear_overlay_override();
+            reflex_until_us_ = now + 180'000;
+        }
         if (strip_ != nullptr && now >= led_until_us_ && SetPixels(color) == ESP_OK) {
             led_until_us_ = now + 250'000;
         }
@@ -535,7 +671,7 @@ private:
                 if (!injected) {
                     const bool cooldown = now < next_knock_us_;
                     const bool touch = now < touch_until_us_;
-                    const bool vibration = now < vibe_quiet_until_us_;
+                    const bool vibration = vibe_active_ || now < vibe_quiet_until_us_;
                     if (cooldown || touch || vibration) {
                         ++blocked_knocks_;
                         std::printf("[imu] knock_suppressed cooldown=%d touch=%d vibration=%d\n",
@@ -564,9 +700,24 @@ private:
                 color = LedTest::Red;
                 break;
             default:
+                if (!injected) {
+                    XiaokouEventBus().publish(Event::imu_posture(
+                        event.posture, event.severity, static_cast<uint32_t>(now / 1000)));
+                }
                 return;
         }
         ApplyReflex(expression, color);
+        if (!injected) {
+            const auto now_ms = static_cast<uint32_t>(now / 1000);
+            if (event.posture == ImuPosture::Knock) {
+                const auto kind =
+                    imu_.data().tap_count == 2 ? KnockKind::Double : KnockKind::Single;
+                XiaokouEventBus().publish(Event::knock(kind, event.severity, now_ms, true));
+            } else {
+                XiaokouEventBus().publish(
+                    Event::imu_posture(event.posture, event.severity, now_ms));
+            }
+        }
         std::printf("[fusion] event=%s source=%s knocks=%" PRIu32
                     " latency_ms=%.1f face=%s wake=%d\n",
                     sensors::imu_event_name(event.posture),
@@ -574,11 +725,17 @@ private:
                     knocks_, (esp_timer_get_time() - event.occurred_us) / 1000.0,
                     face::expression_id(expression), listen);
         if (listen) {
-            Application::GetInstance().StartListeningAutomatically();
+            if (XiaokouBrainIsStarted() && !XiaokouBrainIsNetworkOnline()) {
+                XiaokouEventBus().publish(Event::wake_word(WakeSource::Knock, "knock",
+                                                           static_cast<uint32_t>(now / 1000)));
+            } else {
+                Application::GetInstance().StartListeningAutomatically();
+            }
         }
     }
 
-    void PollAttention(const sensors::RadarTrack& track, uint32_t now_ms, int64_t now) {
+    void PollAttention(const sensors::RadarTrack& track, uint32_t now_ms, int64_t now,
+                       bool apply_gaze) {
         const std::optional<float> radar =
             track.active ? std::optional{track.angle_deg} : std::nullopt;
         const std::optional<float> voice = doa_us_ != 0 && now - doa_us_ < kDoaHoldUs
@@ -589,6 +746,9 @@ private:
         HeadSubsystem::Instance().UpdateTracking(can_move ? attention_.head : std::nullopt,
                                                  head_tracking_);
         const bool look = attention_.source != sensors::AttentionSource::None;
+        if (!apply_gaze || (!look && brain_face_active_.load())) {
+            return;
+        }
         const float head_yaw = head_tracking_.online ? head_tracking_.yaw_deg : 0.0f;
         const float head_pitch = head_tracking_.online ? head_tracking_.pitch_deg : 0.0f;
         const float yaw = look ? attention_.eyes.yaw_deg - head_yaw : 0.0f;
@@ -697,6 +857,20 @@ private:
         return led_strip_refresh(strip_);
     }
 
+    esp_err_t SetVibeDuty(unsigned duty, int64_t now) {
+        auto err = ledc_set_duty(LEDC_LOW_SPEED_MODE, kVibeChannel, duty);
+        if (err == ESP_OK) {
+            err = ledc_update_duty(LEDC_LOW_SPEED_MODE, kVibeChannel);
+        }
+        if (err == ESP_OK) {
+            if (vibe_active_ && duty == 0) {
+                vibe_quiet_until_us_ = now + kVibeSettleUs;
+            }
+            vibe_active_ = duty != 0;
+        }
+        return err;
+    }
+
     void PollOutputs(int64_t now) {
         auto led = led_request_.exchange(LedTest::None);
         if (led == LedTest::None && led_until_us_ != 0 && now >= led_until_us_) {
@@ -708,6 +882,26 @@ private:
             ESP_LOGI(kTag, "LED GPIO%d %s pixels=%d channel_max=%u result=%s", kAmbientLed,
                      led == LedTest::Off ? "off" : "test", kLedCount, kMaxLedChannel,
                      esp_err_to_name(err));
+        } else if (led_until_us_ == 0 && strip_ != nullptr) {
+            std::array<Rgb8, kLedCount> brain_pixels{};
+            bool apply_led = false;
+            {
+                const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+                if (brain_led_dirty_) {
+                    brain_pixels = brain_led_;
+                    brain_led_dirty_ = false;
+                    apply_led = true;
+                }
+            }
+            if (apply_led) {
+                for (int pixel = 0; pixel < kLedCount; ++pixel) {
+                    const uint8_t r = std::min<uint8_t>(brain_pixels[pixel].r, kMaxLedChannel);
+                    const uint8_t g = std::min<uint8_t>(brain_pixels[pixel].g, kMaxLedChannel);
+                    const uint8_t b = std::min<uint8_t>(brain_pixels[pixel].b, kMaxLedChannel);
+                    led_strip_set_pixel(strip_, pixel, r, g, b);
+                }
+                led_strip_refresh(strip_);
+            }
         }
 
         auto vibe = vibe_request_.exchange(VibeTest::None);
@@ -716,16 +910,84 @@ private:
         }
         if (vibe != VibeTest::None) {
             const unsigned duty = vibe == VibeTest::Pulse ? kVibeDuty : 0;
-            esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, kVibeChannel, duty);
-            if (err == ESP_OK) {
-                err = ledc_update_duty(LEDC_LOW_SPEED_MODE, kVibeChannel);
-            }
+            const esp_err_t err = SetVibeDuty(duty, now);
             vibe_until_us_ = err == ESP_OK && duty != 0 ? now + kVibeTestUs : 0;
-            if (vibe_until_us_ != 0) {
-                vibe_quiet_until_us_ = vibe_until_us_ + 150'000;
+            if (duty == 0) {
+                const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+                brain_vibe_dirty_ = brain_vibe_duty_ != 0;
             }
             ESP_LOGI(kTag, "vibe GPIO%d frequency=%" PRIu32 " duty=%u result=%s", kVibrationPwm,
                      ledc_get_freq(LEDC_LOW_SPEED_MODE, kVibeTimer), duty, esp_err_to_name(err));
+        } else if (vibe_until_us_ == 0 && vibe_ready_) {
+            unsigned brain_duty = 0;
+            bool apply_vibe = false;
+            {
+                const std::lock_guard<std::mutex> lock(brain_out_mutex_);
+                if (brain_vibe_dirty_) {
+                    brain_duty = brain_vibe_duty_;
+                    brain_vibe_dirty_ = false;
+                    apply_vibe = true;
+                }
+            }
+            if (apply_vibe) {
+                SetVibeDuty(brain_duty, now);
+            }
+        }
+    }
+
+    void PublishRadarToBus(const sensors::RadarTrack& track, int64_t now_us, uint32_t now_ms) {
+        const bool changed = (track.visible != last_radar_visible_);
+        const bool moved = track.visible && (std::fabs(track.position.x - last_radar_x_) >= 0.04f ||
+                                             std::fabs(track.position.y - last_radar_y_) >= 0.04f);
+        const bool periodic = track.visible && (now_us - last_radar_pub_us_) >= 200'000;
+        if (!changed && !moved && !periodic) {
+            return;
+        }
+        const bool arrived = track.visible && !last_radar_visible_;
+        last_radar_visible_ = track.visible;
+        last_radar_x_ = track.position.x;
+        last_radar_y_ = track.position.y;
+        last_radar_pub_us_ = now_us;
+        XiaokouEventBus().publish(Event::radar_presence(track.visible, track.position.x,
+                                                        track.position.y, track.angle_deg,
+                                                        track.gaze_x, arrived, now_ms, true));
+    }
+
+    void PublishTouchEdge(const TouchEvent& event, int64_t now_us, uint32_t now_ms) {
+        const int idx = static_cast<int>(event.zone);
+        if (idx < 0 || idx >= TouchPads::kCount) {
+            return;
+        }
+        if (event.action == TouchAction::Down) {
+            touch_down_us_[idx] = now_us;
+            last_stroke_us_[idx] = now_us;
+            uint8_t rapid = 1;
+            if (event.zone == TouchZone::Back) {
+                if ((now_us - back_tap_window_us_) > 2'500'000) {
+                    back_tap_count_ = 0;
+                }
+                back_tap_count_ = static_cast<uint8_t>(std::min<unsigned>(back_tap_count_ + 1, 10));
+                back_tap_window_us_ = now_us;
+                rapid = back_tap_count_;
+            }
+            XiaokouEventBus().publish(
+                Event::touch(event.zone, TouchAction::Down, 1.0f, rapid, now_ms));
+        } else if (event.action == TouchAction::Up) {
+            touch_down_us_[idx] = 0;
+            XiaokouEventBus().publish(Event::touch(event.zone, TouchAction::Up, 0.0f, 1, now_ms));
+        }
+    }
+
+    void PublishTouchStrokes(int64_t now_us, uint32_t now_ms) {
+        const auto& pads = touch_.data();
+        for (int i = 0; i < TouchPads::kCount; ++i) {
+            if (pads[i].pressed && touch_down_us_[i] != 0 &&
+                (now_us - touch_down_us_[i]) >= 350'000 &&
+                (now_us - last_stroke_us_[i]) >= 450'000) {
+                last_stroke_us_[i] = now_us;
+                XiaokouEventBus().publish(Event::touch(
+                    static_cast<TouchZone>(i), TouchAction::Stroke, pads[i].change, 1, now_ms));
+            }
         }
     }
 
@@ -819,8 +1081,19 @@ private:
             std::printf("[imu] wake=%d\n", self.imu_wake_.load());
             return 0;
         }
+        if (argc == 3 && std::strcmp(argv[1], "inject") == 0) {
+            for (const auto event : {ImuPosture::Knock, ImuPosture::PickedUp, ImuPosture::Shaken,
+                                     ImuPosture::Fallen}) {
+                if (std::strcmp(argv[2], sensors::imu_event_name(event)) == 0) {
+                    self.reflex_request_.store(static_cast<int>(event));
+                    return 0;
+                }
+            }
+        }
         if (!IsCommand(argc, argv, "dump")) {
-            std::puts("usage: imu dump | irq | sensitivity 0..15 | wake on|off");
+            std::puts(
+                "usage: imu dump | irq | sensitivity 0..15 | wake on|off | "
+                "inject knock|picked_up|shaken|fallen");
             return 1;
         }
         const auto data = self.Snapshot();
@@ -842,19 +1115,6 @@ private:
                     imu.sampled_us, imu.accel_g.x, imu.accel_g.y, imu.accel_g.z, imu.gyro_dps.x,
                     imu.gyro_dps.y, imu.gyro_dps.z, gpio_get_level(kImuInt));
         return 0;
-    }
-
-    static int EventCommand(void* context, int argc, char** argv) {
-        auto& self = *static_cast<Peripherals*>(context);
-        for (const auto event :
-             {ImuPosture::Knock, ImuPosture::PickedUp, ImuPosture::Shaken, ImuPosture::Fallen}) {
-            if (IsCommand(argc, argv, sensors::imu_event_name(event))) {
-                self.reflex_request_.store(static_cast<int>(event));
-                return 0;
-            }
-        }
-        std::puts("usage: event knock | picked_up | shaken | fallen");
-        return 1;
     }
 
     static int I2cCommand(void* context, int argc, char** argv) {
@@ -970,6 +1230,7 @@ private:
     static int FaceCommand(void* context, int argc, char** argv) {
         auto& self = *static_cast<Peripherals*>(context);
         if (argc >= 2 && std::strcmp(argv[1], "dump") == 0) {
+            XiaokouScreen::Instance().Diagnostics("dump");
             const FaceStatus status = self.CurrentFace();
             std::printf("[face] expression=%s name=%s lid_tilt=%.1fdeg overlay=%s\n",
                         status.expression_id, face::expression_name(status.expression),
@@ -977,6 +1238,12 @@ private:
             return 0;
         }
         if (argc >= 2) {
+            const std::string_view mode = argv[1];
+            if (mode == "qr" || mode == "still" || mode == "live" || mode == "full" ||
+                mode == "pwm") {
+                XiaokouScreen::Instance().Diagnostics(mode);
+                return 0;
+            }
             face::Expression expression{};
             if (!face::expression_from_id(argv[1], expression)) {
                 std::puts(
@@ -984,7 +1251,7 @@ private:
                     "love|thinking|listening|speaking|confused>");
                 return 1;
             }
-            self.RequestExpression(argv[1]);
+            self.RequestExpression(argv[1], 4000);
             std::printf("[face] request expression=%s\n", face::expression_id(expression));
             return 0;
         }
@@ -1182,6 +1449,7 @@ private:
     int64_t doa_us_{};
     led_strip_handle_t strip_{};
     bool vibe_ready_{};
+    bool vibe_active_{};
     bool radar_ready_{};
     int64_t led_until_us_{};
     int64_t vibe_until_us_{};
@@ -1212,6 +1480,39 @@ private:
     unsigned scan_found_{};
     std::mutex readings_mutex_;
     Readings readings_{};
+
+    struct BrainFaceState {
+        face::Expression expression{face::Expression::Neutral};
+        bool has_overlay_override{false};
+        face::Overlay overlay_override{face::Overlay::None};
+        float overlay_level{0.0f};
+        float gaze_x{0.0f};
+        float gaze_y{0.0f};
+        float audio_level{0.0f};
+        float breath_level{0.0f};
+        bool blink_pending{false};
+        bool dirty{false};
+    };
+
+    std::mutex brain_out_mutex_;
+    std::atomic<bool> brain_face_active_{false};
+    std::atomic<int64_t> manual_face_until_us_{0};
+    BrainFaceState brain_face_{};
+    std::array<Rgb8, kLedCount> brain_led_{};
+    bool brain_led_valid_{false};
+    bool brain_led_dirty_{false};
+    unsigned brain_vibe_duty_{0};
+    bool brain_vibe_dirty_{false};
+
+    bool last_radar_visible_{false};
+    float last_radar_x_{0.0f};
+    float last_radar_y_{0.0f};
+    int64_t last_radar_pub_us_{0};
+    int64_t last_lux_pub_us_{0};
+    std::array<int64_t, TouchPads::kCount> touch_down_us_{};
+    std::array<int64_t, TouchPads::kCount> last_stroke_us_{};
+    int64_t back_tap_window_us_{0};
+    uint8_t back_tap_count_{0};
 };
 
 Peripherals* g_peripherals = nullptr;
@@ -1233,12 +1534,55 @@ void XiaokouClearDoa() {
 void StartXiaokouPeripherals() {
     static Peripherals peripherals;
     g_peripherals = &peripherals;
-    peripherals.Start();
+    // Allocate sensor, RMT and SPI interrupts on CPU 1. CPU 0 must still
+    // have interrupt slots for Wi-Fi, I2S and TLS after board construction.
+    auto ready = xSemaphoreCreateBinary();
+    if (!ready || xTaskCreatePinnedToCore(
+                      [](void* arg) {
+                          peripherals.Start();
+                          xSemaphoreGive(static_cast<SemaphoreHandle_t>(arg));
+                          vTaskDelete(nullptr);
+                      },
+                      "xk_init", 6144, ready, 4, nullptr, 1) != pdPASS) {
+        ESP_LOGE(kTag, "peripheral init task unavailable");
+    } else {
+        xSemaphoreTake(ready, portMAX_DELAY);
+    }
+    if (ready)
+        vSemaphoreDelete(ready);
 }
 
 void XiaokouRequestFaceExpression(const char* expression_id) {
     if (g_peripherals != nullptr && expression_id != nullptr) {
         g_peripherals->RequestExpression(expression_id);
+    }
+}
+
+void XiaokouSetManualFaceExpression(const char* expression_id, uint32_t hold_ms) {
+    if (g_peripherals != nullptr && expression_id != nullptr) {
+        g_peripherals->RequestExpression(expression_id, hold_ms);
+    }
+}
+
+void XiaokouApplyBrainFace(xk::face::Expression expr, bool has_overlay_override,
+                           xk::face::Overlay overlay_override, float overlay_level, float gaze_x,
+                           float gaze_y, float audio_level, float breath_level,
+                           bool trigger_blink) {
+    if (g_peripherals != nullptr) {
+        g_peripherals->ApplyBrainFace(expr, has_overlay_override, overlay_override, overlay_level,
+                                      gaze_x, gaze_y, audio_level, breath_level, trigger_blink);
+    }
+}
+
+void XiaokouApplyBrainLed(const xk::hal::Rgb8* pixels, int count) {
+    if (g_peripherals != nullptr) {
+        g_peripherals->ApplyBrainLed(pixels, count);
+    }
+}
+
+void XiaokouApplyBrainVibe(float strength) {
+    if (g_peripherals != nullptr) {
+        g_peripherals->ApplyBrainVibe(strength);
     }
 }
 
@@ -1249,4 +1593,12 @@ bool XiaokouGetFaceExpression(char* out, size_t capacity) {
     const FaceStatus status = g_peripherals->CurrentFace();
     std::snprintf(out, capacity, "%s", status.expression_id);
     return true;
+}
+
+void XiaokouGetSensorSummary(XiaokouSensorSummary& out) {
+    if (g_peripherals == nullptr) {
+        out = XiaokouSensorSummary{};
+        return;
+    }
+    out = g_peripherals->GetSensorSummary();
 }
