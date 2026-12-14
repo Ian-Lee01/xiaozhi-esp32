@@ -136,10 +136,10 @@ public:
         NoAudioCodecSimplex::EnableOutput(enable);
     }
 
-    bool PlaySfx(xk::effects::SfxId id) {
+    bool PlaySfx(xk::effects::SfxId id, int volume_override = -1) {
         std::lock_guard<std::mutex> lock(sfx_mutex_);
         xk::effects::SfxSynthesizer synth;
-        if (!synth.start(id, kSpeakerSampleRate, 0.55f)) {
+        if (!synth.start(id, kSpeakerSampleRate, 0.80f)) {
             return false;
         }
         auto& audio_service = Application::GetInstance().GetAudioService();
@@ -147,6 +147,10 @@ public:
             return false;
         }
         bool was_enabled = false;
+        const int prev_volume = output_volume_;
+        if (volume_override >= 1 && volume_override <= 100) {
+            output_volume_ = volume_override;
+        }
         {
             std::lock_guard<std::mutex> ctrl_lock(output_ctrl_mutex_);
             was_enabled = output_enabled_;
@@ -161,8 +165,10 @@ public:
             if (n == 0) {
                 break;
             }
+            speaker_us_.store(esp_timer_get_time());
             NoAudioCodecSimplex::Write(chunk.data(), static_cast<int>(n));
         }
+        speaker_us_.store(esp_timer_get_time());
         {
             std::lock_guard<std::mutex> ctrl_lock(output_ctrl_mutex_);
             sfx_playing_.store(false);
@@ -170,6 +176,7 @@ public:
                 NoAudioCodecSimplex::EnableOutput(false);
             }
         }
+        output_volume_ = prev_volume;
         return true;
     }
 
@@ -319,13 +326,19 @@ public:
             auto& app = Application::GetInstance();
             const auto state = app.GetDeviceState();
             if (state == kDeviceStateIdle || state == kDeviceStateNotifying) {
-                if (state == kDeviceStateIdle && !XiaokouBrainIsNetworkOnline()) {
+                if (state == kDeviceStateIdle && XiaokouBrainIsStarted() &&
+                    !XiaokouBrainIsNetworkOnline()) {
                     const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
                     XiaokouEventBus().publish(
                         xk::Event::wake_word(xk::WakeSource::Button, "boot_offline", now_ms));
                 } else {
                     app.StartListening();
                 }
+            } else if (state == kDeviceStateStarting && XiaokouBrainIsStarted() &&
+                       !XiaokouBrainIsNetworkOnline()) {
+                const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                XiaokouEventBus().publish(
+                    xk::Event::wake_word(xk::WakeSource::Button, "boot_offline", now_ms));
             } else if (state == kDeviceStateListening) {
                 GetAudioCodec()->MarkListenStop();
                 app.StopListening();
@@ -391,6 +404,7 @@ public:
                 if (event == NetworkEvent::Connected) {
                     XiaokouEventBus().publish(xk::Event::network_state(true, now_ms));
                 } else if (event == NetworkEvent::Disconnected ||
+                           event == NetworkEvent::Scanning ||
                            event == NetworkEvent::WifiConfigModeEnter) {
                     XiaokouEventBus().publish(xk::Event::network_state(false, now_ms));
                 }
@@ -444,12 +458,12 @@ esp_err_t XiaokouAudioTone16Bit(int freq_hz, int duration_ms, int volume) {
     return codec->PlayTone16Bit(freq_hz, duration_ms, volume);
 }
 
-bool XiaokouCodecPlaySfx(xk::effects::SfxId id) {
+bool XiaokouCodecPlaySfx(xk::effects::SfxId id, int volume_override) {
     auto* codec = static_cast<XiaokouProtoAudioCodec*>(Board::GetInstance().GetAudioCodec());
     if (codec == nullptr) {
         return false;
     }
-    return codec->PlaySfx(id);
+    return codec->PlaySfx(id, volume_override);
 }
 
 DECLARE_BOARD(XiaokouProto);

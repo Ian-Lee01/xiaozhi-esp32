@@ -106,10 +106,12 @@ public:
                  brain_.emotion().mood().affection);
     }
 
-    void QueueSfx(xk::effects::SfxId id) {
+    void QueueSfx(xk::effects::SfxId id, int volume_override = -1, uint32_t delay_ms = 0) {
         if (id == xk::effects::SfxId::None) {
             return;
         }
+        pending_sfx_vol_.store(volume_override);
+        pending_sfx_delay_ms_.store(std::min<uint32_t>(delay_ms, 2000u));
         pending_sfx_.store(static_cast<int>(id));
         if (sfx_task_ != nullptr) {
             xTaskNotifyGive(sfx_task_);
@@ -119,6 +121,8 @@ public:
     bool IsStarted() const { return started_.load(); }
     bool IsQuietMode() const { return quiet_mode_.load(); }
     bool IsNetworkOnline() const { return network_online_.load(); }
+    bool IsSleeping() const { return sleeping_.load(); }
+    bool AllowAttentionTracking() const { return allow_attention_.load(); }
 
     void GetSummary(char* out, size_t capacity) {
         if (out == nullptr || capacity == 0) {
@@ -144,15 +148,20 @@ private:
         for (;;) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
             const int raw = pending_sfx_.exchange(-1);
+            const int vol = pending_sfx_vol_.exchange(-1);
+            const uint32_t delay_ms = pending_sfx_delay_ms_.exchange(0);
             if (raw <= 0 || raw >= static_cast<int>(xk::effects::SfxId::Count)) {
                 continue;
             }
+            if (delay_ms > 0) {
+                vTaskDelay(pdMS_TO_TICKS(delay_ms));
+            }
             const auto id = static_cast<xk::effects::SfxId>(raw);
-            ESP_LOGI(kTag, "sfx play=%s duration=%lums", xk::effects::sfx_id(id),
+            ESP_LOGI(kTag, "sfx play=%s vol=%d duration=%lums", xk::effects::sfx_id(id), vol,
                      static_cast<unsigned long>(xk::effects::sfx_duration_ms(id)));
             std::printf("[brain] sfx play=%s\n", xk::effects::sfx_id(id));
             std::fflush(stdout);
-            XiaokouCodecPlaySfx(id);
+            XiaokouCodecPlaySfx(id, vol);
         }
     }
 
@@ -180,6 +189,9 @@ private:
     void ApplyOutput(const xk::brain::BrainOutput& out) {
         quiet_mode_.store(out.quiet_mode);
         network_online_.store(out.network_online);
+        sleeping_.store(out.sleeping);
+        allow_attention_.store(!out.sleeping && !out.quiet_mode &&
+                               out.state != xk::brain::PetState::Reflex);
 
         auto& head = xk::hal::esp::HeadSubsystem::Instance();
         auto& servo = xk::hal::esp::ServoSubsystem::Instance();
@@ -581,11 +593,28 @@ private:
             if (!xk::effects::sfx_from_id(argv[2], id)) {
                 std::puts(
                     "[brain] usage: brain sfx <offline_confused|wake_chirp|happy_chirp|"
-                    "protest_beep|sleep_sigh>");
+                    "protest_beep|sleep_sigh> [vol] [delay_ms]");
                 return 1;
             }
-            self.QueueSfx(id);
-            std::printf("[brain] sfx queued=%s\n", xk::effects::sfx_id(id));
+            int vol = -1;
+            uint32_t delay_ms = 0;
+            if (argc >= 4) {
+                uint32_t parsed = 0;
+                if (!parse_u32(argv[3], parsed) || parsed < 1 || parsed > 100) {
+                    std::puts("[brain] sfx volume must be 1..100");
+                    return 1;
+                }
+                vol = static_cast<int>(parsed);
+            }
+            if (argc >= 5) {
+                if (!parse_u32(argv[4], delay_ms) || delay_ms > 2000) {
+                    std::puts("[brain] sfx delay_ms must be 0..2000");
+                    return 1;
+                }
+            }
+            self.QueueSfx(id, vol, delay_ms);
+            std::printf("[brain] sfx queued=%s vol=%d delay=%lu\n", xk::effects::sfx_id(id), vol,
+                        static_cast<unsigned long>(delay_ms));
             return 0;
         }
         if (std::strcmp(sub, "selftest") == 0) {
@@ -593,7 +622,7 @@ private:
         }
         std::puts(
             "usage: brain [status|sleep|wake|quiet <on|off>|net <online|offline>|pause [ms]|"
-            "resume|sfx <id>|selftest]");
+            "resume|sfx <id> [vol] [delay_ms]|selftest]");
         return 1;
     }
 
@@ -762,7 +791,11 @@ private:
     std::atomic<int64_t> paused_until_us_{0};
     std::atomic<bool> quiet_mode_{false};
     std::atomic<bool> network_online_{false};
+    std::atomic<bool> sleeping_{false};
+    std::atomic<bool> allow_attention_{true};
     std::atomic<int> pending_sfx_{-1};
+    std::atomic<int> pending_sfx_vol_{-1};
+    std::atomic<uint32_t> pending_sfx_delay_ms_{0};
     int64_t last_tick_us_{0};
 
     bool last_quiet_{false};
@@ -793,6 +826,12 @@ bool XiaokouBrainIsQuietMode() { return Controller().IsQuietMode(); }
 
 bool XiaokouBrainIsNetworkOnline() { return Controller().IsNetworkOnline(); }
 
+bool XiaokouBrainIsSleeping() { return Controller().IsSleeping(); }
+
+bool XiaokouBrainAllowAttentionTracking() { return Controller().AllowAttentionTracking(); }
+
 void XiaokouBrainGetSummary(char* out, size_t capacity) { Controller().GetSummary(out, capacity); }
 
-void XiaokouQueueSfx(xk::effects::SfxId id) { Controller().QueueSfx(id); }
+void XiaokouQueueSfx(xk::effects::SfxId id, int volume_override) {
+    Controller().QueueSfx(id, volume_override);
+}
