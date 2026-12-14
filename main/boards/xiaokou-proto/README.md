@@ -131,7 +131,7 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 | --- | --- |
 | `imu dump` | 六轴读数、姿态、GPIO39 和 Bosch 特性中断、FIFO 采样、搬动与侧碰抑制计数 |
 | `imu irq` | 临时映射数据就绪中断以验证实体接线 |
-| `imu sensitivity 0..15` | 调整当前敲击阈值，缺省 0 |
+| `imu sensitivity 0..15` | 调整当前敲击阈值，缺省 3（FIFO 门限 0.075 g） |
 | `imu wake on\|off` | 切换敲桌进入语音聆听 |
 | `radar dump`、`radar track on\|off` | 查看眼头跟随数据和切换自主头部跟随 |
 | `audio doa` | 双麦方向、时延、置信度和帧数 |
