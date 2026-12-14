@@ -14,12 +14,14 @@ void StartXiaokouBrain();
 bool XiaokouBrainIsStarted();
 bool XiaokouBrainIsQuietMode();
 bool XiaokouBrainIsNetworkOnline();
+bool XiaokouBrainIsSleeping();
+bool XiaokouBrainAllowAttentionTracking();
 
 /** @brief 获取当前宠物大脑状态摘要文本（供 `self.robot.get_status` 附加）。 */
 void XiaokouBrainGetSummary(char* out, size_t capacity);
 
 /** @brief 在音频空闲时播放本地合成音效（如断网困惑“咿呀声”），非阻塞入队。 */
-void XiaokouQueueSfx(xk::effects::SfxId id);
+void XiaokouQueueSfx(xk::effects::SfxId id, int volume_override = -1);
 
 /** @brief 板级提供的音频播放实现（定义在 xiaokou_proto.cc）。 */
-bool XiaokouCodecPlaySfx(xk::effects::SfxId id);
+bool XiaokouCodecPlaySfx(xk::effects::SfxId id, int volume_override = -1);

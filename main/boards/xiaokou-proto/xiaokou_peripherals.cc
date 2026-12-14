@@ -698,8 +698,12 @@ private:
                     }
                     next_knock_us_ = now + kKnockCooldownUs;
                     ++knocks_;
+                    const auto dev_state = Application::GetInstance().GetDeviceState();
+                    const bool offline_local_state =
+                        (dev_state == kDeviceStateIdle || dev_state == kDeviceStateStarting) &&
+                        XiaokouBrainIsStarted() && !XiaokouBrainIsNetworkOnline();
                     listen = imu_wake_.load() &&
-                             Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+                             (dev_state == kDeviceStateIdle || offline_local_state);
                 }
                 attention_tracker_.knock(static_cast<uint32_t>(now / 1000));
                 expression = face::Expression::Surprised;
@@ -760,11 +764,12 @@ private:
                                                ? std::optional{doa_.angle_deg}
                                                : std::nullopt;
         attention_ = attention_tracker_.update(now_ms, radar, voice);
-        const bool can_move = track_head_.load() && !XiaokouAppsDancing() &&
+        const bool brain_allow = XiaokouBrainAllowAttentionTracking();
+        const bool can_move = track_head_.load() && brain_allow && !XiaokouAppsDancing() &&
                               imu_.data().posture == ImuPosture::Flat;
         HeadSubsystem::Instance().UpdateTracking(can_move ? attention_.head : std::nullopt,
                                                  head_tracking_);
-        const bool look = attention_.source != sensors::AttentionSource::None;
+        const bool look = attention_.source != sensors::AttentionSource::None && brain_allow;
         if (!apply_gaze || (!look && brain_face_active_.load())) {
             return;
         }

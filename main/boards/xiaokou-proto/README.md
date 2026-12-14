@@ -114,8 +114,8 @@ DC 5V 直供底部 `TTL-Bus`，Type-C 悬空）。`pan=ID1`、`tilt=ID2`，出�
 | `servo face <id>` | 切换矢量表情（`neutral/happy/sad/angry/.../confused`）。 |
 | `mcp list`、`mcp call <tool> [json]` | 本地 MCP 诊断：走与云端相同的 `McpServer::ParseMessage` 分发。 |
 
-设备端注册 8 个 `self.robot.*` MCP 工具：`look / nod / shake_head / wave / stretch / home /
-set_emotion / get_status`。回调在应用主任务执行，均为非阻塞：定位为单次总线事务，动作入队
+设备端注册 10 个 `self.robot.*` MCP 工具：`look / nod / shake_head / wave / stretch / home /
+set_emotion / sleep / wake / get_status`（M5 新增 `sleep / wake`）。回调在应用主任务执行，均为非阻塞：定位为单次总线事务，动作入队
 由 20 Hz 头部任务执行，表情通过原子请求交给外围任务修改 `FaceEngine`（无屏时串口可见
 `XiaokouPeripherals: face expression=...` 日志）。
 
@@ -173,7 +173,7 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 | --- | --- |
 | `mood dump \| set <dim> <val> \| save \| reset` | 读取、临时修改或持久化/重置 5 维情绪状态 |
 | `event <knock\|touch\|person\|gesture\|imu\|grab\|release\|voice\|wake\|net\|sleep\|wake_cmd> ...` | 向 `xk::EventBus` 注入合成事件验证联动 |
-| `brain status \| sleep \| wake \| quiet <on\|off> \| net <online\|offline> \| sfx <id> \| selftest` | 查询完整大脑状态、切换模式、试播本地合成音效或运行 8 项自检 |
+| `brain status \| sleep \| wake \| quiet <on\|off> \| net <online\|offline> \| pause [ms] \| resume \| sfx <id> [vol] [delay_ms] \| selftest` | 查询完整大脑状态、切换模式、暂停/恢复、延时及指定音量试播合成音效或运行 8 项自检 |
 | `self.robot.sleep` / `self.robot.wake` / `self.robot.get_status` | M5 新增睡眠/唤醒工具，`get_status` 同步返回情绪与传感器摘要（工具总数 10 个） |
 
-固件烧录后可使用仓库根目录 `python tools/hil/brain_hil_test.py --port COM6` 执行 M5 自动化串口 HIL（验收记录见 `docs/15-M5验收记录.md`）。
+实机验收（2026-12-14）：烧录后在仓库根目录运行 `python tools/hil/brain_hil_test.py --port COM6 --reboot-check` 已通过 **22/22** 全项断言（含 LCD、`brain selftest 8/8`、Listening 安静模式双臂 `out=off`、离线“咿呀声”喇叭声学回环与 NVS 重启持久化；详见主仓库 `docs/15-M5验收记录.md`）。
