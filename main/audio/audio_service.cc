@@ -119,7 +119,7 @@ void AudioService::Start() {
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
                                            AS_EVENT_AUDIO_INPUT_STOP_REQUEST |
-                                           AS_EVENT_PCM_MONITOR_RUNNING);
+                                           AS_EVENT_IDLE_INPUT_RUNNING);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
@@ -174,6 +174,7 @@ void AudioService::Start() {
 void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
+    xEventGroupClearBits(event_group_, AS_EVENT_IDLE_INPUT_RUNNING);
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                          AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
@@ -193,7 +194,26 @@ void AudioService::Stop() {
     }
 }
 
-bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+bool AudioService::EnableIdleInput(bool enable, bool drain) {
+    const auto bits = xEventGroupGetBits(event_group_);
+    if (enable && codec_->WantsIdleInput()) {
+        xEventGroupSetBits(event_group_, AS_EVENT_IDLE_INPUT_RUNNING);
+    } else if (bits & AS_EVENT_IDLE_INPUT_RUNNING) {
+        xEventGroupClearBits(event_group_, AS_EVENT_IDLE_INPUT_RUNNING);
+        if (drain) {
+            // Only the diagnostic caller waits for an in-flight read.
+            const std::lock_guard<std::mutex> lock(input_read_mutex_);
+        }
+    }
+    return (bits & AS_EVENT_IDLE_INPUT_RUNNING) != 0;
+}
+
+bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples,
+                                 bool idle_input) {
+    const std::lock_guard<std::mutex> lock(input_read_mutex_);
+    if (idle_input && (xEventGroupGetBits(event_group_) & AS_EVENT_IDLE_INPUT_RUNNING) == 0) {
+        return false;
+    }
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -231,10 +251,12 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 
 #if CONFIG_USE_AUDIO_DEBUGGER
     // 音频调试：发送原始音频数据
-    if (audio_debugger_ == nullptr) {
-        audio_debugger_ = std::make_unique<AudioDebugger>();
+    if (!idle_input) {
+        if (audio_debugger_ == nullptr) {
+            audio_debugger_ = std::make_unique<AudioDebugger>();
+        }
+        audio_debugger_->Feed(data);
     }
-    audio_debugger_->Feed(data);
 #endif
 
     return true;
@@ -243,8 +265,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 void AudioService::AudioInputTask() {
     constexpr EventBits_t kAudioInputActiveBits =
         AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
-        AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_PCM_MONITOR_RUNNING;
-    std::vector<int16_t> monitor_data;
+        AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_IDLE_INPUT_RUNNING;
+    std::vector<int16_t> idle_pcm;
 
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
@@ -316,9 +338,8 @@ void AudioService::AudioInputTask() {
                 audio_engine_->Feed(std::move(data));
                 continue;
             }
-        }
-
-        if ((bits & AS_EVENT_PCM_MONITOR_RUNNING) && ReadAudioData(monitor_data, 16000, 160)) {
+        } else if ((bits & AS_EVENT_IDLE_INPUT_RUNNING) &&
+                   ReadAudioData(idle_pcm, 16000, 160, true)) {
             continue;
         }
 
@@ -738,14 +759,6 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             audio_engine_->EnableVoiceProcessing(false);
         }
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
-    }
-}
-
-void AudioService::EnablePcmMonitor(bool enable) {
-    if (enable) {
-        xEventGroupSetBits(event_group_, AS_EVENT_PCM_MONITOR_RUNNING);
-    } else {
-        xEventGroupClearBits(event_group_, AS_EVENT_PCM_MONITOR_RUNNING);
     }
 }
 

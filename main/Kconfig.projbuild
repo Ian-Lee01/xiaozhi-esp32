@@ -650,8 +650,9 @@ choice BOARD_TYPE
         bool "WK ESP32-S3 Dev Board (维控智能开发板)"
         depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_XIAOKOU_PROTO
-        bool "XiaoKou Prototype (no display)"
+        bool "XiaoKou Prototype (ST7789P3 + CST816T)"
         depends on IDF_TARGET_ESP32S3
+        select LV_USE_QRCODE
     config BOARD_TYPE_XMINI_C3
         bool "Xmini C3"
         depends on IDF_TARGET_ESP32C3

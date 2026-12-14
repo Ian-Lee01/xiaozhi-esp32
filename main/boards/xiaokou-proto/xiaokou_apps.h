@@ -13,7 +13,7 @@ void StartXiaokouApps();
 void XiaokouAppsNetwork(bool online);
 void XiaokouAppsControl(xk::apps::Control control);
 void XiaokouAppsSwipe(int dx, int dy, int y, int height, int width);
-void XiaokouAppsUpdateView(xk::apps::DeskView& view, bool visible);
+bool XiaokouAppsUpdateView(xk::apps::DeskView& view, bool visible);
 bool XiaokouAppsShowFace();
 
 void XiaokouAppsPcm(const int16_t* samples, size_t count, bool playback);
@@ -24,4 +24,4 @@ const char* XiaokouAppsActiveId();
 
 void XiaokouSetMicMuted(bool muted);
 bool XiaokouMicMuted();
-void XiaokouCodecPlaySpeech(const uint8_t* data, size_t size, bool timer_prompt);
+bool XiaokouCodecPlaySpeech(const uint8_t* data, size_t size, bool timer_prompt);

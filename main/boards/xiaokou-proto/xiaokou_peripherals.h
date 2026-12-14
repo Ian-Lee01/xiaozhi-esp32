@@ -1,13 +1,23 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
-#include <driver/i2c_master.h>
 #include <esp_err.h>
 
+#include "xiaokou_core/audio/doa.h"
 #include "xiaokou_core/face/face_types.h"
 #include "xiaokou_core/hal/hal_types.h"
+
+struct XiaokouStereoFrame {
+    std::array<int16_t, xk::audio::DoaEstimator::kFrames> left;
+    std::array<int16_t, xk::audio::DoaEstimator::kFrames> right;
+    int64_t captured_us{};
+};
+
+void XiaokouSubmitStereo(const XiaokouStereoFrame& frame);
+void XiaokouClearDoa();
 
 struct XiaokouSensorSummary {
     bool radar_present{false};
@@ -21,8 +31,6 @@ struct XiaokouSensorSummary {
 
 // Start the board's sensor task and register commands on the shared console.
 void StartXiaokouPeripherals();
-i2c_master_bus_handle_t XiaokouPeripheralI2c();
-void XiaokouGetFaceFrame(xk::face::FaceFrame& frame);
 void XiaokouGlanceForApp(bool notification);
 
 // M3-B: route an expression request (ASCII id, e.g. "angry") to the vector face engine.

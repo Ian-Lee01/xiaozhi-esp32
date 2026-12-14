@@ -31,6 +31,7 @@
 #include "desk_view.h"
 #include "mcp_server.h"
 #include "settings.h"
+#include "wifi_manager.h"
 #include "xiaokou_app_bus.h"
 #include "xiaokou_brain.h"
 #include "xiaokou_hal_esp/head_subsystem.h"
@@ -122,7 +123,7 @@ public:
     void network(bool online);
     void control(Control command);
     void swipe(int dx, int dy, int y, int height, int width);
-    void update_view(DeskView& view, bool visible);
+    bool update_view(DeskView& view, bool visible);
     void pcm(const int16_t* samples, size_t count, AudioSource source);
     bool dancing() const { return dancing_.load(); }
     bool dnd() const { return dnd_.load(); }
@@ -136,7 +137,7 @@ private:
     void tick();
     void apply_hardware();
     void process_music(AudioSource source, bool allow_dance);
-    static void dance(float direction);
+    void dance(float direction);
     void receive_text(DeskTopic topic, const char* json, size_t size, bool retained);
     void receive_voice(ExternalBytes bytes, size_t size);
     void notify_worker();
@@ -166,6 +167,10 @@ private:
     std::atomic<bool> dnd_{false};
     std::atomic<bool> focusing_{false};
     uint32_t last_beat_{0};
+    uint64_t motor_noise_until_ms_{0};
+    std::atomic<unsigned> beat_moves_{0};
+    unsigned notifications_{0};
+    std::atomic<unsigned> spoken_notices_{0};
     int downlink_sum_{0};
     int downlink_count_{0};
     int tz_minutes_{480};
@@ -191,7 +196,7 @@ void Controller::start() {
     apps_.settings.sedentary_minutes = std::clamp<int>(preferences.GetInt("sit_min", 45), 0, 240);
     tz_minutes_ = std::clamp<int>(preferences.GetInt("tz_min", 480), -720, 840);
     ::Settings display("display");
-    apps_.settings.brightness = std::clamp<int>(display.GetInt("brightness", 75), 5, 100);
+    apps_.settings.brightness = std::clamp<int>(display.GetInt("brightness", 100), 5, 100);
     ::Settings audio("audio");
     apps_.settings.volume = std::clamp<int>(audio.GetInt("output_volume", 30), 0, 100);
 
@@ -260,10 +265,10 @@ void Controller::swipe(int dx, int dy, int y, int height, int width) {
     publish_flags();
 }
 
-void Controller::update_view(DeskView& view, bool visible) {
+bool Controller::update_view(DeskView& view, bool visible) {
     const std::lock_guard lock(mutex_);
     std::tm local{};
-    view.update(apps_, spectrum_, now_ms(), local_time(local) ? &local : nullptr, visible);
+    return view.update(apps_, spectrum_, now_ms(), local_time(local) ? &local : nullptr, visible);
 }
 
 void Controller::pcm(const int16_t* samples, size_t count, AudioSource source) {
@@ -378,7 +383,7 @@ void Controller::tick() {
     if (play_music && !XiaokouBrainIsQuietMode() && analyzer_ && stream_) {
         if (state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
             source = AudioSource::Playback;
-        } else if ((idle || state == kDeviceStateWifiConfiguring) && !XiaokouMicMuted() &&
+        } else if (idle && !XiaokouMicMuted() &&
                    app.GetAudioService().IsPlaybackIdle() && !voice_playing_.load()) {
             source = AudioSource::Microphone;
         }
@@ -461,8 +466,6 @@ void Controller::process_music(AudioSource source, bool allow_dance) {
         }
         analyzer_->reset();
         last_beat_ = 0;
-        Application::GetInstance().GetAudioService().EnablePcmMonitor(source ==
-                                                                      AudioSource::Microphone);
     }
     if (source != AudioSource::Off) {
         std::array<int16_t, MusicAnalyzer::kHop> pcm{};
@@ -471,15 +474,19 @@ void Controller::process_music(AudioSource source, bool allow_dance) {
             if (!bytes) {
                 break;
             }
-            analyzer_->push(pcm.data(), bytes / sizeof(int16_t));
+            const bool accept_onsets = source != AudioSource::Microphone ||
+                                       now_ms() >= motor_noise_until_ms_;
+            analyzer_->push(pcm.data(), bytes / sizeof(int16_t), accept_onsets);
         }
     }
     const auto& spectrum = analyzer_->spectrum();
+    const bool has_tempo = spectrum.active && spectrum.bpm > 0.0f;
     {
         const std::lock_guard lock(mutex_);
         spectrum_ = spectrum;
+        apps_.music.has_tempo = has_tempo;
     }
-    const bool should_dance = allow_dance && spectrum.active && spectrum.beat_count > 0;
+    const bool should_dance = allow_dance && has_tempo && spectrum.beat_count > 0;
     const bool was_dancing = dancing_.exchange(should_dance);
     if (should_dance && last_beat_ != spectrum.beat_count) {
         dance((spectrum.beat_count & 1) ? 1.0f : -1.0f);
@@ -495,6 +502,11 @@ void Controller::dance(float direction) {
     if (head.MovePoseFromBrain(150.0f + 9.0f * direction, 150.0f + 3.0f * direction, 160)) {
         arms.MoveFromBrain(xk::hal::ServoId::ArmLeft, 90.0f + 14.0f * direction, 185);
         arms.MoveFromBrain(xk::hal::ServoId::ArmRight, 90.0f - 14.0f * direction, 185);
+        // Mechanical noise remains visible in the spectrum but cannot become a new beat.
+        motor_noise_until_ms_ = now_ms() + 250;
+        if (direction != 0) {
+            ++beat_moves_;
+        }
     }
 }
 
@@ -561,6 +573,7 @@ void Controller::receive_text(DeskTopic topic, const char* json, size_t size, bo
                 notice.body = std::to_string(count) + " new notifications";
             }
             if (apps_.notify(std::move(notice), now)) {
+                ++notifications_;
                 XiaokouGlanceForApp(true);
                 prompt_ = Prompt::Chime;
                 prompt_until_ms_ = now + 1500;
@@ -661,9 +674,10 @@ void Controller::run_voice() {
         } else if (prompt == Prompt::Stretch) {
             XiaokouCodecPlaySpeech(kStretchStart, kStretchEnd - kStretchStart, true);
         }
-        if (voice.bytes) {
+        if (voice.bytes &&
             XiaokouCodecPlaySpeech(voice.bytes.get() + DeskBus::kVoiceHeader,
-                                   voice.length - DeskBus::kVoiceHeader, false);
+                                   voice.length - DeskBus::kVoiceHeader, false)) {
+            ++spoken_notices_;
         }
         voice_playing_.store(false);
     }
@@ -755,8 +769,8 @@ void Controller::register_console() {
     cmd.hint =
         "status | <page> | timer <focus> <break> | stop | night <start> <end> | "
         "sit <minutes> | tz <minutes> | bus <uri> <pc> <user> <pass> [private-ca] | bus ca-reset | "
-        "bus ca-add <chunk>";
-    cmd.help = "M8 applications, timer, minute-of-day schedule and read-only TLS PC bus";
+        "bus ca-add <chunk> | listen [stop] | offline <seconds>";
+    cmd.help = "Desk apps, TLS PC bus and bench diagnostics";
     cmd.func_w_context = [](void* self, int argc, char** argv) {
         return static_cast<Controller*>(self)->console(argc, argv);
     };
@@ -771,15 +785,64 @@ int Controller::console(int argc, char** argv) {
     if (command == "bus") {
         return configure_bus(argc, argv);
     }
+    if (command == "listen") {
+        auto& app = Application::GetInstance();
+        if (argc == 2 && app.GetDeviceState() == kDeviceStateIdle) {
+            app.StartListeningAutomatically();
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[2]) == "stop") {
+            app.StopListening();
+            return 0;
+        }
+        return 1;
+    }
+    if (command == "offline" && argc == 3) {
+        auto& wifi = WifiManager::GetInstance();
+        int seconds = 0;
+        if (!parse_integer(argv[2], 5, 30, seconds) || !wifi.IsConnected() ||
+            Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return 1;
+        }
+        static std::atomic<bool> running{false};
+        if (running.exchange(true)) {
+            return 1;
+        }
+        const auto ok = xTaskCreate(
+            [](void* duration) {
+                auto& manager = WifiManager::GetInstance();
+                manager.StopStation();
+                printf("[app] Wi-Fi stopped for the offline test\n");
+                vTaskDelay(pdMS_TO_TICKS(reinterpret_cast<intptr_t>(duration) * 1000));
+                manager.StartStation();
+                running.store(false);
+                vTaskDelete(nullptr);
+            },
+            "xk_offline", 4096, reinterpret_cast<void*>(static_cast<intptr_t>(seconds)),
+            3, nullptr);
+        if (ok != pdPASS) {
+            running.store(false);
+            return 1;
+        }
+        return 0;
+    }
     const std::lock_guard lock(mutex_);
     const auto now = now_ms();
     if (command == "status" && argc <= 2) {
+        const auto source = source_.load();
+        const auto active_bands = std::count_if(spectrum_.bands.begin(), spectrum_.bands.end(),
+                                                [](float level) { return level > 0.05f; });
         std::printf(
-            "[app] page=%s dnd=%d night=%d remaining_s=%d PC=%s cpu=%.1f bpm=%.1f beat=%lu\n",
+            "[app] page=%s dnd=%d night=%d remaining_s=%d PC=%s cpu=%.1f bpm=%.1f beat=%lu "
+            "source=%s bands=%d beat_moves=%u notices=%u spoken=%u network=%d drawer=%d\n",
             page_id(apps_.active()), apps_.dnd(), apps_.night(),
             apps_.pomodoro.remaining_seconds(now), apps_.info.fresh(now) ? "online" : "offline",
             apps_.info.fresh(now) ? apps_.info.stats.cpu_pct : -1.0f, spectrum_.bpm,
-            static_cast<unsigned long>(spectrum_.beat_count));
+            static_cast<unsigned long>(spectrum_.beat_count),
+            source == AudioSource::Microphone ? "mic"
+            : source == AudioSource::Playback ? "playback" : "off",
+            static_cast<int>(active_bands), beat_moves_.load(), notifications_,
+            spoken_notices_.load(), online_.load(), apps_.drawer());
         return 0;
     }
     if (const auto page = parse_page(command); page && argc == 2) {
@@ -886,7 +949,9 @@ void XiaokouAppsControl(Control control) { desk().control(control); }
 void XiaokouAppsSwipe(int dx, int dy, int y, int height, int width) {
     desk().swipe(dx, dy, y, height, width);
 }
-void XiaokouAppsUpdateView(DeskView& view, bool visible) { desk().update_view(view, visible); }
+bool XiaokouAppsUpdateView(DeskView& view, bool visible) {
+    return desk().update_view(view, visible);
+}
 bool XiaokouAppsShowFace() { return desk().active() == Page::Face; }
 void XiaokouAppsPcm(const int16_t* samples, size_t count, bool playback) {
     desk().pcm(samples, count, playback ? AudioSource::Playback : AudioSource::Microphone);

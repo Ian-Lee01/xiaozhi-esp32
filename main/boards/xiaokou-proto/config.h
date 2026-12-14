@@ -27,6 +27,7 @@ inline constexpr int kScsBaudRate = 1000000;
 inline constexpr gpio_num_t kRadarRx = GPIO_NUM_41;
 inline constexpr gpio_num_t kSensorSda = GPIO_NUM_17;
 inline constexpr gpio_num_t kSensorScl = GPIO_NUM_18;
+inline constexpr gpio_num_t kImuInt = GPIO_NUM_39;
 inline constexpr gpio_num_t kTouchHead = GPIO_NUM_1;
 inline constexpr gpio_num_t kTouchBack = GPIO_NUM_2;
 inline constexpr gpio_num_t kTouchChin = GPIO_NUM_14;
@@ -35,10 +36,10 @@ inline constexpr gpio_num_t kVibrationPwm = GPIO_NUM_8;
 
 inline constexpr gpio_num_t kLcdDc = GPIO_NUM_9;
 inline constexpr gpio_num_t kLcdCs = GPIO_NUM_10;
-inline constexpr gpio_num_t kLcdMosi = GPIO_NUM_11;
+inline constexpr gpio_num_t kLcdData = GPIO_NUM_11;
 inline constexpr gpio_num_t kLcdClock = GPIO_NUM_12;
 inline constexpr gpio_num_t kLcdReset = GPIO_NUM_13;
 inline constexpr gpio_num_t kLcdBacklight = GPIO_NUM_21;
-inline constexpr gpio_num_t kTouchInterrupt = GPIO_NUM_38;
+inline constexpr gpio_num_t kTouchIrq = GPIO_NUM_38;
 
 #endif
