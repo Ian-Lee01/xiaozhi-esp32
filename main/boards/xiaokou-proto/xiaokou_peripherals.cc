@@ -18,6 +18,7 @@
 #include <driver/ledc.h>
 #include <esp_console.h>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -271,7 +272,8 @@ public:
         Register("vibe", "test | off", "Test the vibration PWM output", &VibeCommand);
         Register("face", "dump | qr | still | live | full | pwm | <expression-id>",
                  "Vector eyes and QR preview", &FaceCommand);
-        Register("audio", "status | doa | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
+        Register("audio",
+                 "status | stop | doa | play [name] | mic [ms] | tone [Hz] [ms] [vol] | selftest",
                  "Inspect the audio path and verify speaker output with the microphones",
                  &AudioCommand);
     }
@@ -1103,14 +1105,15 @@ private:
             " gpio=%d edges=%" PRIu32 " motion_irqs=%" PRIu32 " tap_irqs=%" PRIu32
             " knocks=%" PRIu32 " suppressed=%" PRIu32
             " sensitivity=%u tap_count=%u posture=%s armed=%d wake=%d blocked_posture=%" PRIu32
-            " blocked_filter=%" PRIu32 " blocked_impulse=%" PRIu32 " blocked_motion=%" PRIu32
-            " impact_irqs=%" PRIu32 "\n",
+            " blocked_filter=%" PRIu32 " blocked_motion=%" PRIu32 " impact_irqs=%" PRIu32
+            " fifo_irqs=%" PRIu32 " fifo_samples=%" PRIu32 " fifo_pulses=%" PRIu32
+            " fifo_overruns=%" PRIu32 "\n",
             imu.online, imu.address, imu.chip_id, imu.init_status, imu.samples, imu.errors, kImuInt,
             imu.irq_edges, imu.motion_irqs, imu.tap_irqs, data.knocks,
-            data.blocked_knocks + imu.suppressed_taps + imu.unconfirmed_taps + imu.moving_taps,
-            imu.tap_sensitivity, imu.tap_count, sensors::imu_event_name(imu.posture),
-            imu.knock_armed, self.imu_wake_.load(), imu.suppressed_taps, data.blocked_knocks,
-            imu.unconfirmed_taps, imu.moving_taps, imu.impact_irqs);
+            data.blocked_knocks + imu.suppressed_taps + imu.moving_taps, imu.tap_sensitivity,
+            imu.tap_count, sensors::imu_event_name(imu.posture), imu.knock_armed,
+            self.imu_wake_.load(), imu.suppressed_taps, data.blocked_knocks, imu.moving_taps,
+            imu.impact_irqs, imu.fifo_irqs, imu.fifo_samples, imu.fifo_pulses, imu.fifo_overruns);
         std::printf("[imu] sample_us=%" PRId64
                     " accel_g=(%+.3f,%+.3f,%+.3f) "
                     "gyro_dps=(%+.2f,%+.2f,%+.2f) int_level=%d\n",
@@ -1330,10 +1333,16 @@ private:
         if (IsCommand(argc, argv, "status")) {
             std::printf(
                 "[audio] input=%dHz output=%dHz in_channels=%d volume=%d input_enabled=%d "
-                "output_enabled=%d state=%d\n",
+                "output_enabled=%d reset=%s state=%d\n",
                 codec->input_sample_rate(), codec->output_sample_rate(), codec->input_channels(),
                 codec->output_volume(), codec->input_enabled(), codec->output_enabled(),
+                Board::ResetReasonName(esp_reset_reason()),
                 static_cast<int>(Application::GetInstance().GetDeviceState()));
+            return 0;
+        }
+        if (IsCommand(argc, argv, "stop")) {
+            Application::GetInstance().StopListening();
+            std::puts("[audio] stop requested");
             return 0;
         }
         if (IsCommand(argc, argv, "doa")) {
@@ -1424,7 +1433,7 @@ private:
             return RunAudioSelfTest(codec, freq_hz, volume);
         }
         std::puts(
-            "usage: audio status | doa | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
+            "usage: audio status | stop | doa | play [name] | mic [ms] | tone [Hz] [ms] [volume] | "
             "tone16 [Hz] [ms] [volume] | selftest [Hz] [volume]");
         return 1;
     }
