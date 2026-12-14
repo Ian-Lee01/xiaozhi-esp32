@@ -1107,13 +1107,14 @@ private:
             " sensitivity=%u tap_count=%u posture=%s armed=%d wake=%d blocked_posture=%" PRIu32
             " blocked_filter=%" PRIu32 " blocked_motion=%" PRIu32 " impact_irqs=%" PRIu32
             " fifo_irqs=%" PRIu32 " fifo_samples=%" PRIu32 " fifo_pulses=%" PRIu32
-            " fifo_overruns=%" PRIu32 "\n",
+            " fifo_overruns=%" PRIu32 " blocked_contact=%" PRIu32 "\n",
             imu.online, imu.address, imu.chip_id, imu.init_status, imu.samples, imu.errors, kImuInt,
             imu.irq_edges, imu.motion_irqs, imu.tap_irqs, data.knocks,
-            data.blocked_knocks + imu.suppressed_taps + imu.moving_taps, imu.tap_sensitivity,
-            imu.tap_count, sensors::imu_event_name(imu.posture), imu.knock_armed,
-            self.imu_wake_.load(), imu.suppressed_taps, data.blocked_knocks, imu.moving_taps,
-            imu.impact_irqs, imu.fifo_irqs, imu.fifo_samples, imu.fifo_pulses, imu.fifo_overruns);
+            data.blocked_knocks + imu.suppressed_taps + imu.moving_taps + imu.side_impact_taps,
+            imu.tap_sensitivity, imu.tap_count, sensors::imu_event_name(imu.posture),
+            imu.knock_armed, self.imu_wake_.load(), imu.suppressed_taps, data.blocked_knocks,
+            imu.moving_taps, imu.impact_irqs, imu.fifo_irqs, imu.fifo_samples, imu.fifo_pulses,
+            imu.fifo_overruns, imu.side_impact_taps);
         std::printf("[imu] sample_us=%" PRId64
                     " accel_g=(%+.3f,%+.3f,%+.3f) "
                     "gyro_dps=(%+.2f,%+.2f,%+.2f) int_level=%d\n",
