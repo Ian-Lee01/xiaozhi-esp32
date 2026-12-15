@@ -121,7 +121,7 @@ set_emotion / sleep / wake / get_status`（M5 新增 `sleep / wake`）。回调�
 
 实机状态（2026-12-12）：双舵机菊花链（`pan=ID1 / tilt=ID2`）已联调通过——`scan found=2`、
 双轴定位误差 ≤0.4°、`servo head selftest` 10/10、`tools/hil/scs_head_hil_test.py` **36/36**。
-剩余“头部装配后真实手掰”与“联网后云端语音”两项现场验收，详见 `docs/14-M3-B验收记录.md`。
+剩余“头部装配后真实手掰”与“联网后云端语音”两项现场验收，详见 `docs/12-M3验收记录.md` 阶段 B §6.3。
 
 ## M4-B 敲桌唤醒与感知融合
 
@@ -138,7 +138,7 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 | `audio stop` | 结束聆听并回到待命 |
 | `imu inject knock\|picked_up\|shaken\|fallen` | 注入本地反射 |
 
-眼睛目标领先舵机约 200 ms。头部手动动作、扭矩与保护优先。有效的雷达目标优先于声音粗定位。台架验收记录在主仓库的 `docs/15-M4-B验收记录.md`。
+眼睛目标领先舵机约 200 ms。头部手动动作、扭矩与保护优先。有效的雷达目标优先于声音粗定位。台架验收记录在主仓库的 `docs/13-M4验收记录.md` 阶段 B。
 
 ## M2-A 音频链路诊断
 
@@ -176,4 +176,4 @@ BMI270 接 3.3 V，与 APDS-9960 和 AHT20 共用 `GPIO17/18`。将 BMI270 的 `
 | `brain status \| sleep \| wake \| quiet <on\|off> \| net <online\|offline> \| pause [ms] \| resume \| sfx <id> [vol] [delay_ms] \| selftest` | 查询完整大脑状态、切换模式、暂停/恢复、延时及指定音量试播合成音效或运行 8 项自检 |
 | `self.robot.sleep` / `self.robot.wake` / `self.robot.get_status` | M5 新增睡眠/唤醒工具，`get_status` 同步返回情绪与传感器摘要（工具总数 10 个） |
 
-实机验收（2026-12-14）：烧录后在仓库根目录运行 `python tools/hil/brain_hil_test.py --port COM6 --reboot-check` 已通过 **22/22** 全项断言（含 LCD、`brain selftest 8/8`、Listening 安静模式双臂 `out=off`、离线“咿呀声”喇叭声学回环与 NVS 重启持久化；详见主仓库 `docs/15-M5验收记录.md`）。
+实机验收（2026-12-14）：烧录后在仓库根目录运行 `python tools/hil/brain_hil_test.py --port COM6 --reboot-check` 已通过 **22/22** 全项断言（含 LCD、`brain selftest 8/8`、Listening 安静模式双臂 `out=off`、离线“咿呀声”喇叭声学回环与 NVS 重启持久化；详见主仓库 `docs/14-M5验收记录.md`）。
