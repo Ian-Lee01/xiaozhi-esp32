@@ -334,6 +334,18 @@ void RegisterBusCommand() {
     }
 }
 
+// 板级构造函数在 lwIP/esp_netif 初始化之前运行：此时直接启动 esp-mqtt 会在
+// tcpip_send_msg_wait_sem 断言崩溃（IDF: Invalid mbox）并重启循环。因此开机自动
+// 连接必须延后到网络栈就绪之后；串口 `bus set` 是在系统启动完成后执行，可直接连。
+void DeferredStartTask(void*) {
+    vTaskDelay(pdMS_TO_TICKS(6000));
+    if (!g_password.empty()) {
+        ESP_LOGI(kTag, "deferred bus start after network stack init");
+        StartClient(g_uri, g_username, g_password);
+    }
+    vTaskDelete(nullptr);
+}
+
 }  // namespace
 
 void StartXiaokouDeviceBus() {
@@ -355,7 +367,12 @@ void StartXiaokouDeviceBus() {
         std::fflush(stdout);
         return;
     }
-    StartClient(uri, username, password);
+    g_uri = uri;
+    g_username = username;
+    g_password = password;
+    if (xTaskCreate(DeferredStartTask, "xk_bus_start", 4096, nullptr, 2, nullptr) != pdPASS) {
+        ESP_LOGE(kTag, "failed to create deferred bus start task");
+    }
 }
 
 bool XiaokouDeviceBusConnected() { return g_connected.load(); }

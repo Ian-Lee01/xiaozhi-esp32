@@ -2,6 +2,10 @@
 
 #include "settings.h"
 
+#include <cstdio>
+#include <cstring>
+
+#include <esp_console.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <ota_url.h>
@@ -22,6 +26,44 @@ std::string SanitizeUrl(const std::string& url, const char* what) {
         return {};
     }
     return url;
+}
+
+// 运维/调试用：endpoint status | primary | fallback
+// 只修改 NVS 里保存的选择，下次启动或 OTA 检查时生效（不影响当前已建立的连接）。
+int EndpointCommand(void* /*context*/, int argc, char** argv) {
+    auto& manager = EndpointManager::GetInstance();
+    if (argc < 2 || std::strcmp(argv[1], "status") == 0) {
+        std::printf("[endpoint] active=%s dual=%d primary=%s fallback=%s\n",
+                    manager.UsingFallback() ? "fallback" : "primary",
+                    manager.HasDualEndpoints() ? 1 : 0, manager.PrimaryOtaUrl().c_str(),
+                    manager.FallbackOtaUrl().c_str());
+        return 0;
+    }
+    if (std::strcmp(argv[1], "primary") == 0 || std::strcmp(argv[1], "reset") == 0) {
+        manager.SetUsingFallback(false);
+        std::puts("[endpoint] saved active=primary; reboot to use primary OTA");
+        return 0;
+    }
+    if (std::strcmp(argv[1], "fallback") == 0) {
+        manager.SetUsingFallback(true);
+        std::puts("[endpoint] saved active=fallback; reboot to use fallback OTA");
+        return 0;
+    }
+    std::puts("usage: endpoint status | endpoint primary | endpoint fallback");
+    return 1;
+}
+
+void RegisterEndpointCommand() {
+    esp_console_cmd_t cmd{};
+    cmd.command = "endpoint";
+    cmd.help = "Dual OTA endpoints: endpoint status | primary | fallback (takes effect on next boot)";
+    cmd.func_w_context = EndpointCommand;
+    cmd.context = nullptr;
+    cmd.argtable = nullptr;
+    const esp_err_t err = esp_console_cmd_register(&cmd);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "endpoint console command unavailable: %s", esp_err_to_name(err));
+    }
 }
 
 }  // namespace
@@ -50,6 +92,7 @@ EndpointManager::EndpointManager() {
     } else if (!primary_url_.empty()) {
         ESP_LOGI(TAG, "Self-hosted endpoint without fallback: %s", primary_url_.c_str());
     }
+    RegisterEndpointCommand();
 }
 
 bool EndpointManager::UsingFallback() const {
