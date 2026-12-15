@@ -1215,6 +1215,7 @@ idf_component_register(SRCS ${SOURCES}
                         esp_psram
                         esp_netif
                         esp_eth
+                        esp_http_client
                         esp_adc
                         esp_driver_gpio
                         esp_driver_uart
@@ -1235,8 +1236,14 @@ idf_component_register(SRCS ${SOURCES}
                         fatfs
                         xiaozhi-fonts
                         xiaokou_hal_esp
+                        xiaokou_ui
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+if(CONFIG_BOARD_TYPE_XIAOKOU_PROTO AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    target_add_binary_data(${COMPONENT_LIB} boards/xiaokou-proto/break.ulaw BINARY)
+    target_add_binary_data(${COMPONENT_LIB} boards/xiaokou-proto/stretch.ulaw BINARY)
+endif()
 
 # Keep project-owned C++ on GNU C++23. ESP-IDF 6 may default to a newer
 # dialect; pin the baseline so main/ does not depend on it.

@@ -31,6 +31,7 @@ struct XiaokouSensorSummary {
 
 // Start the board's sensor task and register commands on the shared console.
 void StartXiaokouPeripherals();
+void XiaokouGlanceForApp(bool notification);
 
 // M3-B: route an expression request (ASCII id, e.g. "angry") to the vector face engine.
 // Thread-safe: the request is consumed by the peripheral task, which owns the FaceEngine.

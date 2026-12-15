@@ -5,6 +5,7 @@
 #include "audio_codec.h"
 #include "board.h"
 #include "config.h"
+#include "xiaokou_apps.h"
 #include "xiaokou_brain.h"
 #include "xiaokou_core/audio/acoustic_probe.h"
 #include "xiaokou_core/events/event_bus.h"
@@ -278,6 +279,11 @@ public:
                  &AudioCommand);
     }
 
+    void GlanceForApp(bool notification) {
+        const int64_t until = esp_timer_get_time() + 1'100'000;
+        app_glance_.store(notification ? until : -until);
+    }
+
     void SubmitStereo(const XiaokouStereoFrame& frame) {
         if (stereo_queue_ != nullptr) {
             xQueueOverwrite(stereo_queue_, &frame);
@@ -415,7 +421,9 @@ private:
             ReportInit("AHT20", aht_.attach(i2c_bus_));
         }
 
+#if CONFIG_XIAOKOU_PROTO_LCD
         ReportInit("ST7789", XiaokouScreen::Instance().Start(i2c_bus_));
+#endif
         ReportInit("WS2812B", InitStrip());
         const esp_err_t vibe_err = InitVibe();
         ReportInit("vibration", vibe_err);
@@ -541,6 +549,14 @@ private:
             }
             PollAttention(track, static_cast<uint32_t>(attention_us / 1000), attention_us,
                           !manual_face);
+            const auto glance = app_glance_.load();
+            if (std::abs(glance) > attention_us && !manual_face) {
+                face_.set_gaze(glance > 0 ? 0.65f : 0.0f, glance > 0 ? -0.80f : 0.20f);
+                if (last_app_glance_ != glance && glance < 0) {
+                    face_.force_blink();
+                }
+            }
+            last_app_glance_ = glance;
             XiaokouScreen::Instance().Update(face_, (attention_us - previous) / 1'000'000.0f);
             previous = attention_us;
 
@@ -749,8 +765,8 @@ private:
                                                : std::nullopt;
         attention_ = attention_tracker_.update(now_ms, radar, voice);
         const bool brain_allow = XiaokouBrainAllowAttentionTracking();
-        const bool can_move =
-            track_head_.load() && imu_.data().posture == ImuPosture::Flat && brain_allow;
+        const bool can_move = track_head_.load() && brain_allow && !XiaokouAppsDancing() &&
+                              imu_.data().posture == ImuPosture::Flat;
         HeadSubsystem::Instance().UpdateTracking(can_move ? attention_.head : std::nullopt,
                                                  head_tracking_);
         const bool look = attention_.source != sensors::AttentionSource::None && brain_allow;
@@ -1456,6 +1472,8 @@ private:
     sensors::Attention attention_{};
     HeadTrackingState head_tracking_{};
     face::FaceEngine face_{};
+    std::atomic<int64_t> app_glance_{0};
+    int64_t last_app_glance_{0};
     xk::audio::DoaEstimator doa_estimator_{};
     xk::audio::DoaEstimate doa_{};
     XiaokouStereoFrame doa_pcm_{};
@@ -1568,6 +1586,12 @@ void StartXiaokouPeripherals() {
     }
     if (ready)
         vSemaphoreDelete(ready);
+}
+
+void XiaokouGlanceForApp(bool notification) {
+    if (g_peripherals) {
+        g_peripherals->GlanceForApp(notification);
+    }
 }
 
 void XiaokouRequestFaceExpression(const char* expression_id) {

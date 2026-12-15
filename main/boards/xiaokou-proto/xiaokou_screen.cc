@@ -9,10 +9,15 @@
 #include <cstring>
 #include "application.h"
 #include "config.h"
+#include "lvgl_font.h"
 #include "settings.h"
 #include "wifi_manager.h"
+#include "xiaokou_apps.h"
 #include "xiaokou_core/face/face_renderer.h"
 #include "xiaokou_peripherals.h"
+
+LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
+LV_FONT_DECLARE(font_noto_sans_basic_20_4);
 
 namespace {
 constexpr char kTag[] = "XkScreen";
@@ -53,7 +58,7 @@ esp_err_t ConfigureGlass(esp_lcd_panel_io_handle_t io) {
     }
     return ESP_OK;
 }
-unsigned Millis() { return esp_timer_get_time() / 1000; }
+uint32_t Millis() { return esp_timer_get_time() / 1000; }
 }  // namespace
 
 XiaokouScreen& XiaokouScreen::Instance() {
@@ -134,8 +139,9 @@ esp_err_t XiaokouScreen::Start(i2c_master_bus_handle_t bus) {
         return ESP_ERR_NO_MEM;
     width_ = W;
     height_ = H;
+    StartDeskView();
     if (xTaskCreatePinnedToCore([](void* arg) { static_cast<XiaokouScreen*>(arg)->Run(); },
-                                "xk_lcd", 6144, this, 2, nullptr, 1) != pdPASS)
+                                "xk_lcd", 8192, this, 2, nullptr, 1) != pdPASS)
         return ESP_ERR_NO_MEM;
     Settings settings("display");
     const int saved = settings.GetInt("brightness", 100);
@@ -220,8 +226,157 @@ void XiaokouScreen::Diagnostics(std::string_view mode) {
         SetBrightness(75);
     if (mode == "qr")
         preview_until_ = esp_timer_get_time() + 10000000;
-    printf("[screen] frames=%u touch_samples=%u brightness=%u\n", draws_.load(), contacts_.load(),
-           brightness());
+    printf("[screen] frames=%u touch_samples=%u brightness=%u desk_frames=%u errors=%u\n",
+           draws_.load(), contacts_.load(), brightness(), ui_draws_.load(), draw_errors_.load());
+}
+
+bool XiaokouScreen::SetTextFont(std::shared_ptr<LvglFont> font) {
+    if (!ui_display_ || !font || !font->font()) {
+        return false;
+    }
+    const std::lock_guard lock(font_mutex_);
+    requested_font_ = std::move(font);
+    return true;
+}
+
+void XiaokouScreen::StartDeskView() {
+    lv_init();
+    lv_tick_set_cb(Millis);
+    ui_display_ = lv_display_create(W, H);
+    if (!ui_display_) {
+        ESP_LOGE(kTag, "Could not create desk display");
+        return;
+    }
+
+    // The screen task drives both renderers using the same panel and DMA stripe.
+    lv_timer_pause(lv_display_get_refr_timer(ui_display_));
+    lv_display_set_color_format(ui_display_, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(ui_display_, stripe_, nullptr, W * Rows * sizeof(*stripe_),
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_user_data(ui_display_, this);
+    lv_display_set_flush_cb(ui_display_, [](lv_display_t* display, const lv_area_t* area,
+                                            uint8_t* color_map) {
+        auto& screen = *static_cast<XiaokouScreen*>(lv_display_get_user_data(display));
+        const auto width = lv_area_get_width(area);
+        const auto height = lv_area_get_height(area);
+        const auto stride = lv_display_get_buf_active(display)->header.stride;
+        auto* packed = reinterpret_cast<uint16_t*>(color_map);
+        for (int y = 0; y < height; ++y) {
+            const auto* row = reinterpret_cast<const uint16_t*>(color_map + y * stride);
+            for (int x = 0; x < width; ++x)
+                *packed++ = __builtin_bswap16(row[x]);
+        }
+        const auto err = screen.DrawStripe(area->x1, area->y1, area->x2 + 1, area->y2 + 1,
+                                           color_map);
+        if (lv_display_flush_is_last(display) && err == ESP_OK)
+            ++screen.ui_draws_;
+        lv_display_flush_ready(display);
+    });
+
+    auto* layer = lv_display_get_layer_top(ui_display_);
+    ui_face_ = lv_canvas_create(layer);
+    lv_canvas_set_buffer(ui_face_, pixels_, W / 2, H / 2, LV_COLOR_FORMAT_ARGB8888);
+    lv_obj_set_pos(ui_face_, 0, 0);
+    lv_obj_set_style_transform_pivot_x(ui_face_, 0, 0);
+    lv_obj_set_style_transform_pivot_y(ui_face_, 0, 0);
+    lv_obj_set_style_transform_scale_x(ui_face_, 512, 0);
+    lv_obj_set_style_transform_scale_y(ui_face_, 512, 0);
+    desk_view_.mount(layer, 0, 0, W, &font_noto_sans_basic_20_4, &BUILTIN_TEXT_FONT,
+                     XiaokouAppsControl, XiaokouAppsSwipe);
+
+    if (touch_) {
+        ui_input_ = lv_indev_create();
+        if (ui_input_) {
+            lv_indev_set_type(ui_input_, LV_INDEV_TYPE_POINTER);
+            lv_indev_set_display(ui_input_, ui_display_);
+            lv_indev_set_mode(ui_input_, LV_INDEV_MODE_EVENT);
+            lv_indev_set_user_data(ui_input_, this);
+            lv_indev_set_read_cb(ui_input_, [](lv_indev_t* indev, lv_indev_data_t* data) {
+                auto& screen = *static_cast<XiaokouScreen*>(lv_indev_get_user_data(indev));
+                data->point = screen.ui_point_;
+                data->state = screen.ui_pressed_ ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+            });
+        }
+    }
+}
+
+bool XiaokouScreen::RefreshDeskView(int x, int y, const FaceFrame& face) {
+    if (!ui_display_) {
+        return false;
+    }
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool music_playback = std::string_view(XiaokouAppsActiveId()) == "music" &&
+                                (state == kDeviceStateSpeaking || state == kDeviceStateNotifying);
+    const bool visible = state == kDeviceStateIdle || music_playback ||
+                         state == kDeviceStateWifiConfiguring;
+    if (ui_input_ && (x >= 0 || ui_pressed_)) {
+        if (visible) {
+            ui_pressed_ = x >= 0;
+            if (ui_pressed_)
+                ui_point_ = {x, y};
+            lv_indev_read(ui_input_);
+        } else if (ui_pressed_) {
+            lv_indev_reset(ui_input_, nullptr);
+            ui_pressed_ = false;
+        }
+    }
+
+    {
+        const std::lock_guard lock(font_mutex_);
+        if (requested_font_ != applied_font_) {
+            desk_view_.set_data_font(requested_font_->font());
+            applied_font_ = requested_font_;
+        }
+    }
+    if (!XiaokouAppsUpdateView(desk_view_, visible)) {
+        ui_visible_ = false;
+        return false;
+    }
+
+    if (!ui_visible_) {
+        lv_obj_invalidate(lv_display_get_screen_active(ui_display_));
+        ui_visible_ = true;
+        cache_valid_ = false;
+    }
+    if (XiaokouAppsShowFace()) {
+        RenderFace(face, x, y);
+        lv_obj_remove_flag(ui_face_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(ui_face_);
+    } else {
+        lv_obj_add_flag(ui_face_, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_refr_now(ui_display_);
+    return true;
+}
+
+void XiaokouScreen::RenderFace(const FaceFrame& face, int x, int y) {
+    FaceRenderStyle style;
+    style.draw_background = false;
+    style.glow_radius_frac = 0.009f;
+    std::fill_n(pixels_, W * H / 4, 0xff000000);
+    xk::face::render_face(face, pixels_, W / 2, H / 2, style);
+    if (x >= 0) {
+        int cx = x / 2, cy = y / 2;
+        for (int row = std::max(0, cy - 6); row <= std::min(H / 2 - 1, cy + 6); ++row) {
+            for (int col = std::max(0, cx - 6); col <= std::min(W / 2 - 1, cx + 6); ++col) {
+                int d = (col - cx) * (col - cx) + (row - cy) * (row - cy);
+                if (d >= 16 && d <= 36)
+                    pixels_[row * (W / 2) + col] = 0xffffbd38;
+            }
+        }
+    }
+}
+
+esp_err_t XiaokouScreen::DrawStripe(int x, int y, int right, int bottom, const void* data) {
+    auto err = esp_lcd_panel_draw_bitmap(panel_, x, y, right, bottom, data);
+    if (err == ESP_OK) {
+        // Drain DMA before either renderer reuses the stripe.
+        err = esp_lcd_panel_io_tx_param(io_, -1, nullptr, 0);
+    }
+    if (err != ESP_OK) {
+        ++draw_errors_;
+    }
+    return err;
 }
 
 esp_err_t XiaokouScreen::Flush(bool qr) {
@@ -230,7 +385,7 @@ esp_err_t XiaokouScreen::Flush(bool qr) {
         // The panel retains unchanged rows. Compare before expanding to RGB565.
         constexpr size_t bytes = W * Rows / 4 * sizeof(uint32_t);
         const int offset = top * W / 4;
-        if (previous_ && draws_ != 0 &&
+        if (previous_ && cache_valid_ &&
             std::memcmp(previous_ + offset, pixels_ + offset, bytes) == 0) {
             continue;
         }
@@ -245,14 +400,12 @@ esp_err_t XiaokouScreen::Flush(bool qr) {
             }
             std::memcpy(row + W, row, W * sizeof(*row));
         }
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(panel_, 0, top, W, top + Rows, stripe_), kTag,
-                            "draw");
-        // Drain DMA before reusing this stripe.
-        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io_, -1, nullptr, 0), kTag, "sync");
+        ESP_RETURN_ON_ERROR(DrawStripe(0, top, W, top + Rows, stripe_), kTag, "draw");
         if (previous_)
             std::memcpy(previous_ + offset, pixels_ + offset, bytes);
         sent = true;
     }
+    cache_valid_ = previous_ != nullptr;
     sent_last_frame_ = sent;
     if (sent && (++draws_ == 1 || qr))
         ESP_LOGI(kTag, "240x280 flushed %s", qr ? "QR" : "eyes");
@@ -270,6 +423,10 @@ void XiaokouScreen::Run() {
         if (!ssid.empty()) {
             if (shown == ssid)
                 continue;
+            if (ui_input_)
+                lv_indev_reset(ui_input_, nullptr);
+            ui_pressed_ = false;
+            ui_visible_ = false;
             std::string payload = "WIFI:T:nopass;S:" + ssid + ";;";
             uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(kQrVersion)], code[sizeof(tmp)];
             if (!qrcodegen_encodeText(payload.c_str(), tmp, code, qrcodegen_Ecc_MEDIUM, 1,
@@ -285,25 +442,15 @@ void XiaokouScreen::Run() {
             if (Flush(true) == ESP_OK)
                 shown = ssid;
         } else {
-            if (shown.empty() && still_until_.load() > esp_timer_get_time() && frame.x < 0 &&
-                frame.face.expression == Expression::Neutral)
+            if (RefreshDeskView(frame.x, frame.y, frame.face)) {
+                vTaskDelay(1);
+                continue;
+            }
+            if (cache_valid_ && shown.empty() && still_until_.load() > esp_timer_get_time() &&
+                frame.x < 0 && frame.face.expression == Expression::Neutral)
                 continue;
             shown.clear();
-            FaceRenderStyle style;
-            style.draw_background = false;
-            style.glow_radius_frac = 0.009f;
-            std::fill_n(pixels_, W * H / 4, 0xff000000);
-            render_face(frame.face, pixels_, W / 2, H / 2, style);
-            if (frame.x >= 0) {
-                int cx = frame.x / 2, cy = frame.y / 2;
-                for (int y = std::max(0, cy - 6); y <= std::min(H / 2 - 1, cy + 6); ++y) {
-                    for (int x = std::max(0, cx - 6); x <= std::min(W / 2 - 1, cx + 6); ++x) {
-                        int d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-                        if (d >= 16 && d <= 36)
-                            pixels_[y * (W / 2) + x] = 0xffffbd38;
-                    }
-                }
-            }
+            RenderFace(frame.face, frame.x, frame.y);
             Flush(false);
         }
         // DMA waits yield on active frames. Yield explicitly when no rows changed.

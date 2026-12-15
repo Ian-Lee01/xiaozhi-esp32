@@ -1333,7 +1333,14 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+void Application::PlayRemoteMedia(std::string audio_url, NotifyHttpsOptions https) {
+    Schedule([this, url = std::move(audio_url), https = std::move(https)]() mutable {
+        StartNotification(std::move(url), {}, std::move(https), false);
+    });
+}
+
+void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                                    NotifyHttpsOptions https, bool play_chime) {
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
@@ -1358,7 +1365,9 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     if (playback_id == 0) {
         playback_id = ++notification_playback_id_;
     }
-    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    if (play_chime) {
+        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    }
 
     bool started = notify_player_.Start(
         std::move(audio_url), std::move(subtitles), playback_id,
@@ -1371,7 +1380,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         },
         [this](uint32_t id, bool success) {
             Schedule([this, id, success]() { HandleNotificationFinished(id, success); });
-        });
+        }, std::move(https));
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");

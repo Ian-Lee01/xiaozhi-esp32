@@ -120,6 +120,7 @@ public:
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
+    void PlayRemoteMedia(std::string audio_url, NotifyHttpsOptions https);
     AudioService& GetAudioService() { return audio_service_; }
     
     /**
@@ -184,7 +185,8 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                           NotifyHttpsOptions https = {}, bool play_chime = true);
     void StopNotification();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 
