@@ -34,6 +34,13 @@ public:
     const std::string& GetActivationCode() const { return activation_code_; }
     std::string GetCheckVersionUrl();
 
+    /**
+     * Force the OTA endpoint for the next CheckVersion() call (used to probe the
+     * primary endpoint while the fallback one is active). Empty restores the
+     * normal endpoint selection.
+     */
+    void SetUrlOverride(std::string url) { url_override_ = std::move(url); }
+
 private:
     std::string activation_message_;
     std::string activation_code_;
@@ -49,6 +56,7 @@ private:
     std::string firmware_url_;
     std::string activation_challenge_;
     std::string serial_number_;
+    std::string url_override_;
     int activation_timeout_ms_ = 30000;
 
     std::function<void(int progress, size_t speed)> upgrade_callback_;

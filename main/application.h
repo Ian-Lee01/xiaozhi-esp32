@@ -160,6 +160,9 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
+    TaskHandle_t endpoint_task_handle_ = nullptr;
+    bool endpoint_switching_ = false;
+    std::function<void()> endpoint_retry_;
 
 
     // Event handlers
@@ -174,6 +177,9 @@ private:
     void ContinueOpenAudioChannel(ListeningMode mode);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);
+    bool OpenAudioChannelForEndpoint(std::function<void()> retry);
+    void StartEndpointRefresh(std::function<void()> retry);
+    void StartPrimaryProbe();
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();

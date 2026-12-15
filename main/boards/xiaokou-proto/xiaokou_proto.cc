@@ -6,6 +6,7 @@
 #include "led/led.h"
 #include "wifi_board.h"
 #include "xiaokou_brain.h"
+#include "xiaokou_device_bus.h"
 #include "xiaokou_peripherals.h"
 #include "xiaokou_robot_mcp.h"
 #include "xiaokou_screen.h"
@@ -381,6 +382,8 @@ public:
         StartXiaokouPeripherals();
         RegisterXiaokouRobotTools();
         StartXiaokouBrain();
+        // M7：小叩总线 MQTTS 遥测上报（凭据在 NVS xk_bus，串口 `bus` 命令配置）。
+        StartXiaokouDeviceBus();
 
         if (servo_err != ESP_OK) {
             ESP_LOGE(kTag, "servo subsystem start failed: %s", esp_err_to_name(servo_err));

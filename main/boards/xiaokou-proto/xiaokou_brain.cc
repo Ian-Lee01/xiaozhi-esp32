@@ -140,6 +140,25 @@ public:
                       o.mood.affection, o.quiet_mode ? 1 : 0, o.network_online ? 1 : 0);
     }
 
+    bool GetTelemetry(XiaokouBrainTelemetry& out) {
+        if (!started_.load()) {
+            return false;
+        }
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto& o = brain_.output();
+        out.mood_score = o.mood_score;
+        out.valence = o.mood.valence;
+        out.arousal = o.mood.arousal;
+        out.energy = o.mood.energy;
+        out.boredom = o.mood.boredom;
+        out.affection = o.mood.affection;
+        out.quiet = o.quiet_mode;
+        out.online = o.network_online;
+        out.sleeping = sleeping_.load();
+        out.started = true;
+        return true;
+    }
+
 private:
     static void BrainTaskEntry(void* arg) { static_cast<BrainController*>(arg)->BrainLoop(); }
     static void SfxTaskEntry(void* arg) { static_cast<BrainController*>(arg)->SfxLoop(); }
@@ -831,6 +850,10 @@ bool XiaokouBrainIsSleeping() { return Controller().IsSleeping(); }
 bool XiaokouBrainAllowAttentionTracking() { return Controller().AllowAttentionTracking(); }
 
 void XiaokouBrainGetSummary(char* out, size_t capacity) { Controller().GetSummary(out, capacity); }
+
+bool XiaokouBrainGetTelemetry(XiaokouBrainTelemetry& out) {
+    return Controller().GetTelemetry(out);
+}
 
 void XiaokouQueueSfx(xk::effects::SfxId id, int volume_override) {
     Controller().QueueSfx(id, volume_override);

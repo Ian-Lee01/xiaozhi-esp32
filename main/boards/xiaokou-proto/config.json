@@ -5,7 +5,11 @@
         {
             "name": "xiaokou-proto",
             "sdkconfig_append": [
-                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"
+                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",
+                "CONFIG_XIAOKOU_PRIMARY_OTA_URL=\"http://47.117.14.79:8003/xiaozhi/ota/\"",
+                "CONFIG_XIAOKOU_FALLBACK_OTA_URL=\"https://api.tenclass.net/xiaozhi/ota/\"",
+                "CONFIG_XIAOKOU_BUS_URI=\"mqtts://47.117.14.79:8883\"",
+                "CONFIG_XIAOKOU_BUS_USERNAME=\"xiaokou-device\""
             ]
         }
     ]

@@ -353,6 +353,21 @@ def _wake_word_sdkconfig_options(
         options.append("CONFIG_WAKE_WORD_DISABLED=y")
         return normalized, options, ["CONFIG_WAKE_WORD_DISABLED"]
 
+    if normalized == "xiaokou":
+        # XiaoKou M7：ESP-SR MultiNet 自定义唤醒词“小叩小叩”（拼音 xiao kou xiao kou）。
+        # 上游约定唤醒词只能由 build.py 选择，不写进板级 config.json，这里连同命令词文本
+        # 一起下发；中文通用 MultiNet7 量化模型，仅支持 ESP32-S3/P4/S31。
+        if target not in _AFE_WAKE_WORD_TARGETS:
+            raise ValueError(f"XiaoKou custom wake word is not supported for target {target}")
+        options.extend((
+            "CONFIG_USE_CUSTOM_WAKE_WORD=y",
+            "CONFIG_SR_MN_CN_MULTINET7_QUANT=y",
+            'CONFIG_CUSTOM_WAKE_WORD="xiao kou xiao kou"',
+            'CONFIG_CUSTOM_WAKE_WORD_DISPLAY="小叩小叩"',
+            "CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20",
+        ))
+        return normalized, options, ["CONFIG_USE_CUSTOM_WAKE_WORD", "CONFIG_SR_MN_CN_MULTINET7_QUANT"]
+
     if target not in _ESP_WAKE_WORD_TARGETS | _AFE_WAKE_WORD_TARGETS:
         raise ValueError(f"Wake-word selection is not supported for target {target}")
     if not _WAKE_WORD_MODEL_PATTERN.fullmatch(normalized):
@@ -1791,7 +1806,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         metavar="MODEL",
         help=(
             "Wake-word model (for example wn9_jarvis_tts), "
-            "'nihaoxiaozhi', 'hiesp', or 'disabled'. Defaults to nihaoxiaozhi "
+            "'nihaoxiaozhi', 'hiesp', 'xiaokou' (ESP-SR MultiNet custom wake word "
+            "“小叩小叩”), or 'disabled'. Defaults to nihaoxiaozhi "
             "for zh-CN/zh-TW and hiesp otherwise; disabled on unsupported boards"
         ),
     )

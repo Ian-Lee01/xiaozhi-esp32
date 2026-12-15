@@ -6,6 +6,37 @@ config OTA_URL
     help
         The application will access this URL to check for new firmwares and server address.
 
+config XIAOKOU_PRIMARY_OTA_URL
+    string "XiaoKou self-hosted OTA URL (primary endpoint)"
+    default ""
+    help
+        Self-hosted endpoint used first, e.g. http://47.117.14.79:8003/xiaozhi/ota/.
+        An "ota_url" saved by the Wi-Fi configuration portal takes precedence.
+        Leave empty to keep the upstream single-endpoint behavior.
+
+config XIAOKOU_FALLBACK_OTA_URL
+    string "XiaoKou fallback OTA URL"
+    default "https://api.tenclass.net/xiaozhi/ota/"
+    help
+        Endpoint used when the self-hosted one is unavailable (a single attempt
+        slower than 5 s, or 3 consecutive failures). Leave empty to disable the
+        fallback.
+
+config XIAOKOU_BUS_URI
+    string "XiaoKou MQTT bus URI (MQTTS)"
+    default ""
+    help
+        Default device-side XiaoKou bus endpoint, e.g. mqtts://47.117.14.79:8883.
+        Credentials (username/password) are provisioned over the serial console
+        with `bus set <uri> <username> <password>` and stored in NVS xk_bus.
+
+config XIAOKOU_BUS_USERNAME
+    string "XiaoKou MQTT bus username"
+    default "xiaokou-device"
+    help
+        Default MQTT username for the device account. Its ACL allows writing
+        xiaokou/<client-id>/# where client-id is the device MAC address.
+
 choice
     prompt "Flash Assets"
     default FLASH_DEFAULT_ASSETS if !USE_EMOTE_MESSAGE_STYLE

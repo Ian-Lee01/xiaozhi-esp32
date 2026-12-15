@@ -1,6 +1,7 @@
 #include "ota.h"
 #include "assets/lang_config.h"
 #include "cjson_utils.h"
+#include "endpoint_manager.h"
 #include "protocols/protocol.h"
 #include "settings.h"
 #include "system_info.h"
@@ -57,6 +58,15 @@ Ota::~Ota() {
 }
 
 std::string Ota::GetCheckVersionUrl() {
+    if (!url_override_.empty()) {
+        return url_override_;
+    }
+    // 双端点（自建优先、官方兜底）启用时，由 EndpointManager 给出当前端点；
+    // 未配置自建端点时返回空串，沿用上游默认逻辑。
+    auto active_url = EndpointManager::GetInstance().ActiveOtaUrl();
+    if (!active_url.empty()) {
+        return active_url;
+    }
     Settings settings("wifi", false);
     std::string url = settings.GetString("ota_url");
     if (!wifi_config::IsValidOtaUrl(url)) {

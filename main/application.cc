@@ -5,6 +5,7 @@
 #include "board.h"
 #include "cjson_utils.h"
 #include "display.h"
+#include "endpoint_manager.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
 #include "settings.h"
@@ -14,11 +15,13 @@
 
 #include <driver/gpio.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #define TAG "Application"
 
@@ -300,6 +303,12 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
+            // 兜底端点运行期间，空闲时定期探测自建端点是否恢复
+            if (GetDeviceState() == kDeviceStateIdle && endpoint_task_handle_ == nullptr &&
+                EndpointManager::GetInstance().ShouldProbePrimary()) {
+                StartPrimaryProbe();
+            }
+
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
@@ -480,16 +489,28 @@ void Application::CheckAssetsVersion() {
 
 void Application::CheckNewVersion() {
     const int MAX_RETRY = 10;
+    // 双端点下自建端点最多试 EndpointManager::kMaxFailures 次，间隔固定 2 秒，
+    // 尽快切到兜底端点；兜底端点沿用上游的指数退避。
+    const int PRIMARY_RETRY_DELAY = 2;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
 
     auto& board = Board::GetInstance();
+    auto& endpoints = EndpointManager::GetInstance();
     while (true) {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
+        const int64_t start_us = esp_timer_get_time();
         auto check = ota_->CheckVersion();
         if (!check) {
+            const int elapsed_ms = static_cast<int>((esp_timer_get_time() - start_us) / 1000);
+            if (endpoints.ReportFailure(elapsed_ms)) {
+                // 自建端点不可用，已切到兜底端点：立即用它重试，不计入上游的退避重试
+                retry_count = 0;
+                retry_delay = 10;
+                continue;
+            }
             retry_count++;
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
@@ -515,17 +536,22 @@ void Application::CheckNewVersion() {
             }
             Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
 
-            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
+            const bool on_primary = endpoints.HasDualEndpoints() && !endpoints.UsingFallback();
+            const int wait_seconds = on_primary ? PRIMARY_RETRY_DELAY : retry_delay;
+            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", wait_seconds,
                      retry_count, MAX_RETRY);
-            for (int i = 0; i < retry_delay; i++) {
+            for (int i = 0; i < wait_seconds; i++) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 if (GetDeviceState() == kDeviceStateIdle) {
                     break;
                 }
             }
-            retry_delay *= 2;  // Double the retry delay
+            if (!on_primary) {
+                retry_delay *= 2;  // Double the retry delay
+            }
             continue;
         }
+        endpoints.ReportSuccess();
         retry_count = 0;
         retry_delay = 10;  // Reset retry delay
 
@@ -875,13 +901,15 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error)
+    if (!OpenAudioChannelForEndpoint([this, mode]() { ContinueOpenAudioChannel(mode); })) {
+        // Return to idle so the device is not stuck in the connecting
+        // state (not every failure path reports a network error).
+        // While the fallback endpoint is being refreshed the state stays
+        // Connecting so the scheduled retry can continue the flow.
+        if (!endpoint_switching_) {
             SetDeviceState(kDeviceStateIdle);
-            return;
         }
+        return;
     }
 
     SetListeningMode(mode);
@@ -1011,14 +1039,16 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
-    if (!protocol_->IsAudioChannelOpened()) {
-        if (!protocol_->OpenAudioChannel()) {
-            // Return to idle so the device is not stuck in the connecting
-            // state (not every failure path reports a network error), and
-            // wake word detection is re-enabled by the idle state handler.
+    if (!OpenAudioChannelForEndpoint([this, wake_word]() { ContinueWakeWordInvoke(wake_word); })) {
+        // Return to idle so the device is not stuck in the connecting
+        // state (not every failure path reports a network error), and
+        // wake word detection is re-enabled by the idle state handler.
+        // While the fallback endpoint is being refreshed the state stays
+        // Connecting so the scheduled retry can continue the flow.
+        if (!endpoint_switching_) {
             SetDeviceState(kDeviceStateIdle);
-            return;
         }
+        return;
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
@@ -1036,6 +1066,96 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     play_popup_on_listening_ = true;
     SetListeningMode(GetDefaultListeningMode());
 #endif
+}
+
+bool Application::OpenAudioChannelForEndpoint(std::function<void()> retry) {
+    if (protocol_->IsAudioChannelOpened()) {
+        return true;
+    }
+
+    auto& endpoints = EndpointManager::GetInstance();
+    const int64_t start_us = esp_timer_get_time();
+    const bool opened = protocol_->OpenAudioChannel();
+    const int elapsed_ms = static_cast<int>((esp_timer_get_time() - start_us) / 1000);
+    if (opened) {
+        endpoints.ReportSuccess();
+        return true;
+    }
+    if (!endpoints.ReportFailure(elapsed_ms)) {
+        return false;
+    }
+
+    // 自建端点不可用：已切到兜底端点。后台向兜底 OTA 重新取 websocket 配置，
+    // 成功后回到主循环重试一次，失败则回到空闲态。
+    StartEndpointRefresh(std::move(retry));
+    return false;
+}
+
+void Application::StartEndpointRefresh(std::function<void()> retry) {
+    if (endpoint_task_handle_ != nullptr) {
+        // 已有刷新或探测任务在跑，交给它完成后由下次唤醒重试
+        ESP_LOGW(TAG, "Endpoint task is already running");
+        return;
+    }
+    endpoint_switching_ = true;
+    endpoint_retry_ = std::move(retry);
+    auto task = [](void* arg) {
+        auto* app = static_cast<Application*>(arg);
+        Ota ota;
+        const bool ok = ota.CheckVersion().has_value();
+        app->endpoint_task_handle_ = nullptr;
+        app->Schedule([app, ok]() {
+            app->endpoint_switching_ = false;
+            if (!ok) {
+                ESP_LOGE(TAG, "Fallback endpoint is not reachable either");
+                app->SetDeviceState(kDeviceStateIdle);
+                return;
+            }
+            ESP_LOGI(TAG, "Fallback endpoint configured, retrying audio channel");
+            auto retry = std::move(app->endpoint_retry_);
+            app->endpoint_retry_ = nullptr;
+            if (retry) {
+                retry();
+            }
+        });
+        vTaskDelete(NULL);
+    };
+    if (xTaskCreate(task, "endpoint_refresh", 4096 * 3, this, 2, &endpoint_task_handle_) != pdPASS) {
+        endpoint_task_handle_ = nullptr;
+        endpoint_switching_ = false;
+        ESP_LOGE(TAG, "Failed to create endpoint refresh task");
+    }
+}
+
+void Application::StartPrimaryProbe() {
+    if (endpoint_task_handle_ != nullptr) {
+        return;
+    }
+    auto* url = new std::string(EndpointManager::GetInstance().PrimaryOtaUrl());
+    auto task = [](void* arg) {
+        std::unique_ptr<std::string> url(static_cast<std::string*>(arg));
+        auto* app = &Application::GetInstance();
+        Ota ota;
+        ota.SetUrlOverride(*url);
+        const bool ok = ota.CheckVersion().has_value();
+        app->endpoint_task_handle_ = nullptr;
+        app->Schedule([app, ok]() {
+            if (!ok) {
+                ESP_LOGW(TAG, "Primary endpoint is still unreachable");
+                return;
+            }
+            auto& endpoints = EndpointManager::GetInstance();
+            endpoints.SetUsingFallback(false);
+            endpoints.ReportSuccess();
+            ESP_LOGI(TAG, "Primary endpoint is healthy again, switched back");
+        });
+        vTaskDelete(NULL);
+    };
+    if (xTaskCreate(task, "endpoint_probe", 4096 * 3, url, 2, &endpoint_task_handle_) != pdPASS) {
+        delete url;
+        endpoint_task_handle_ = nullptr;
+        ESP_LOGE(TAG, "Failed to create endpoint probe task");
+    }
 }
 
 void Application::HandleStateChangedEvent() {
