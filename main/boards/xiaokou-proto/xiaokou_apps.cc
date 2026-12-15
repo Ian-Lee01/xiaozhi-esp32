@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -100,6 +101,41 @@ bool parse_integer(const char* text, int low, int high, int& value) {
     return true;
 }
 
+bool url_safe(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~';
+}
+
+bool valid_catalog(std::string_view origin, std::string_view token) {
+    return origin.starts_with("https://") && origin.size() > 8 && origin.size() <= 192 &&
+           origin.substr(8).find_first_of("/?#@ \\\r\n\t") == std::string_view::npos &&
+           token.size() >= 16 && token.size() <= 128 &&
+           std::all_of(token.begin(), token.end(), url_safe);
+}
+
+std::string encode_query(std::string_view text) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    encoded.reserve(text.size() * 3);
+    for (const unsigned char ch : text) {
+        if (url_safe(ch)) {
+            encoded.push_back(ch);
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(hex[ch >> 4]);
+            encoded.push_back(hex[ch & 15]);
+        }
+    }
+    return encoded;
+}
+
+struct CatalogTrack {
+    std::string url;
+    NotifyHttpsOptions https;
+    uint64_t queued_ms;
+    bool heard_reply;
+};
+
 enum class AudioSource : uint8_t { Off, Microphone, Playback };
 enum class Prompt : uint8_t { None, Chime, Break, Stretch };
 
@@ -146,6 +182,8 @@ private:
     void register_console();
     int console(int argc, char** argv);
     int configure_bus(int argc, char** argv);
+    bool queue_catalog_track(std::string_view name);
+    void play_queued_track(DeviceState state, uint64_t now);
 
     static constexpr size_t kStreamBytes = 8192;
     static constexpr int kTickMs = 25;
@@ -185,6 +223,7 @@ private:
     PlayedVoice pending_voice_;
     std::string voice_id_;
     std::string ca_base64_;
+    std::optional<CatalogTrack> queued_track_;
 };
 
 void Controller::start() {
@@ -389,6 +428,7 @@ void Controller::tick() {
         }
     }
     process_music(source, allow_dance);
+    play_queued_track(state, now);
 }
 
 void Controller::apply_hardware() {
@@ -683,6 +723,70 @@ void Controller::run_voice() {
     }
 }
 
+bool Controller::queue_catalog_track(std::string_view name) {
+    if (!online_.load() || name.size() > 128 ||
+        name.find_first_of("\r\n\t") != std::string_view::npos) {
+        return false;
+    }
+    ::Settings settings(kSettings);
+    const auto value = settings.GetString("catalog");
+    const auto split = value.find('\n');
+    if (split == std::string::npos) {
+        return false;
+    }
+    const std::string_view origin(value.data(), split);
+    const std::string_view token(value.data() + split + 1, value.size() - split - 1);
+    if (!valid_catalog(origin, token)) {
+        return false;
+    }
+    ::Settings bus(kBusSettings);
+    CatalogTrack song{std::string(origin) + "/track?name=" +
+                          encode_query(name.empty() ? "random" : name),
+                      {bus.GetString("ca"), std::string(token)}, now_ms(),
+                      Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking};
+    const std::lock_guard lock(mutex_);
+    queued_track_ = std::move(song);
+    ESP_LOGI(kTag, "Catalog track queued");
+    return true;
+}
+
+void Controller::play_queued_track(DeviceState state, uint64_t now) {
+    auto& app = Application::GetInstance();
+    std::optional<CatalogTrack> selected;
+    bool finish_listening = false;
+    {
+        const std::lock_guard lock(mutex_);
+        if (!queued_track_) {
+            return;
+        }
+        if (!online_.load() || now - queued_track_->queued_ms >= 20'000) {
+            queued_track_.reset();
+            return;
+        }
+        if (state == kDeviceStateSpeaking) {
+            queued_track_->heard_reply = true;
+            return;
+        }
+        if (!app.GetAudioService().IsPlaybackIdle() || voice_playing_.load()) {
+            return;
+        }
+        if (state == kDeviceStateIdle) {
+            selected.swap(queued_track_);
+            apps_.open(Page::Music, now);
+            apps_.music.enabled = true;
+            publish_flags();
+        } else if (state == kDeviceStateListening) {
+            // Let the spoken reply finish before taking over the shared decoder.
+            finish_listening = queued_track_->heard_reply || now - queued_track_->queued_ms >= 5000;
+        }
+    }
+    if (selected) {
+        app.PlayRemoteMedia(std::move(selected->url), std::move(selected->https));
+    } else if (finish_listening) {
+        app.StopListening();
+    }
+}
+
 void Controller::register_mcp() {
     auto& mcp = McpServer::GetInstance();
     mcp.AddTool(
@@ -737,6 +841,16 @@ void Controller::register_mcp() {
                                             apps_.pomodoro.remaining_seconds(now_ms()));
                     return result;
                 });
+    mcp.AddTool("self.music.play",
+                "用户要求播放歌曲、音乐或点歌时调用。按曲名播放 ECS 曲库中的音频并打开音乐频谱。"
+                "未指定曲名时使用 random。",
+                PropertyList({Property("name", kPropertyTypeString, std::string("random"))}),
+                [this](const PropertyList& properties) -> ReturnValue {
+                    if (queue_catalog_track(properties["name"].value<std::string>())) {
+                        return std::string("曲库播放已排队，简短确认后设备会自动打开音乐页。");
+                    }
+                    return std::string("曲库未配置、设备未联网或曲名无效，当前无法播放。");
+                });
     mcp.AddTool("self.pc.get_status",
                 "查询 Windows 电脑真实 CPU / 内存 / GPU 温度和占用、网络速率。询问电脑 CPU "
                 "多少时调用；online 为 false 表示暂无实时数据。",
@@ -769,7 +883,8 @@ void Controller::register_console() {
     cmd.hint =
         "status | <page> | timer <focus> <break> | stop | night <start> <end> | "
         "sit <minutes> | tz <minutes> | bus <uri> <pc> <user> <pass> [private-ca] | bus ca-reset | "
-        "bus ca-add <chunk> | listen [stop] | offline <seconds>";
+        "bus ca-add <chunk> | catalog <https-origin> <token> | play [song] | "
+        "listen [stop] | offline <seconds>";
     cmd.help = "Desk apps, TLS PC bus and bench diagnostics";
     cmd.func_w_context = [](void* self, int argc, char** argv) {
         return static_cast<Controller*>(self)->console(argc, argv);
@@ -784,6 +899,19 @@ int Controller::console(int argc, char** argv) {
     const std::string_view command = argc > 1 ? argv[1] : "status";
     if (command == "bus") {
         return configure_bus(argc, argv);
+    }
+    if (command == "catalog" && argc == 4) {
+        if (!valid_catalog(argv[2], argv[3])) {
+            std::puts("[app] Invalid HTTPS catalog settings.");
+            return 1;
+        }
+        ::Settings settings(kSettings, true);
+        settings.SetString("catalog", std::string(argv[2]) + "\n" + argv[3]);
+        std::puts("[app] HTTPS catalog saved.");
+        return 0;
+    }
+    if (command == "play" && argc <= 3) {
+        return queue_catalog_track(argc == 3 ? argv[2] : "random") ? 0 : 1;
     }
     if (command == "listen") {
         auto& app = Application::GetInstance();

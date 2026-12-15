@@ -5,6 +5,8 @@
 #include <cstring>
 #include <memory>
 
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
 #include <esp_log.h>
 
 #include "board.h"
@@ -29,8 +31,10 @@ NotifyPlayer::~NotifyPlayer() { Stop(); }
 
 bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subtitles,
                          uint32_t playback_id, SubtitleCallback subtitle_callback,
-                         FinishedCallback finished_callback) {
-    if (playback_id == 0 || !IsSupportedUrl(audio_url)) {
+                         FinishedCallback finished_callback, NotifyHttpsOptions https) {
+    const bool authenticated = !https.ca_pem.empty() || !https.bearer_token.empty();
+    if (playback_id == 0 || !IsSupportedUrl(audio_url) ||
+        (authenticated && !audio_url.starts_with("https://"))) {
         return false;
     }
 
@@ -45,6 +49,7 @@ bool NotifyPlayer::Start(std::string audio_url, std::vector<NotifySubtitle> subt
             return false;
         }
         audio_url_ = std::move(audio_url);
+        https_ = std::move(https);
         subtitles_ = std::move(subtitles);
         displayed_text_.clear();
         subtitle_callback_ = std::move(subtitle_callback);
@@ -171,98 +176,159 @@ void NotifyPlayer::WorkerEntry(void* arg) {
     vTaskDelete(nullptr);
 }
 
+bool NotifyPlayer::PlayOgg(uint32_t playback_id,
+                           const std::function<int(char*, size_t)>& read) {
+    auto demuxer = std::make_unique<OggDemuxer>();
+    uint32_t media_position_ms = 0;
+    bool packet_error = false;
+    demuxer->OnPacket(
+        [this, playback_id, &media_position_ms, &packet_error](
+            const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
+            if (packet_error || IsCancelled(playback_id)) {
+                packet_error = true;
+                return;
+            }
+
+            auto packet = std::make_unique<AudioStreamPacket>();
+            packet->sample_rate = sample_rate;
+            packet->frame_duration = frame_duration_ms;
+            packet->playback_id = playback_id;
+            packet->media_position_ms = media_position_ms;
+            packet->payload.assign(data, data + size);
+
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (cancelled_ || !active_ || playback_id != playback_id_) {
+                    packet_error = true;
+                    return;
+                }
+                playback_drained_ = false;
+            }
+
+            if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true)) {
+                packet_error = true;
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stream_started_ = true;
+            }
+            media_position_ms += frame_duration_ms;
+        });
+
+    std::array<char, kHttpReadBufferSize> buffer;
+    while (!packet_error && !IsCancelled(playback_id)) {
+        const int size = read(buffer.data(), buffer.size());
+        if (size < 0) {
+            return false;
+        }
+        if (size == 0) {
+            if (demuxer->Finish()) {
+                return true;
+            }
+            ESP_LOGE(TAG, "Ogg stream ended before a complete audio stream");
+            return false;
+        }
+        demuxer->Process(reinterpret_cast<const uint8_t*>(buffer.data()), size);
+        if (demuxer->HasError()) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool NotifyPlayer::PlayNotification(uint32_t playback_id, const std::string& audio_url) {
+    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+    if (!http) {
+        return false;
+    }
+    http->SetTimeout(kHttpTimeoutMs);
+    http->SetHeader("Accept", "audio/ogg, application/ogg");
+    http->SetHeader("Accept-Encoding", "identity");
+    auto opened = http->Open("GET", audio_url);
+    if (!opened) {
+        ESP_LOGE(TAG, "Failed to open notification HTTP request: %s",
+                 opened.error().ToString().c_str());
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    bool success = false;
+    if (!status) {
+        ESP_LOGE(TAG, "Notification HTTP status failed: %s", status.error().ToString().c_str());
+    } else if (*status < 200 || *status >= 300) {
+        ESP_LOGE(TAG, "Notification HTTP request returned status %d", *status);
+    } else {
+        success = PlayOgg(playback_id, [&http](char* buffer, size_t length) {
+            auto count = http->Read(buffer, length);
+            if (!count) {
+                ESP_LOGE(TAG, "Notification HTTP read failed: %s", count.error().ToString().c_str());
+                return -1;
+            }
+            return *count;
+        });
+    }
+    http->Close();
+    return success;
+}
+
+bool NotifyPlayer::PlayHttps(uint32_t playback_id, const std::string& audio_url,
+                             const NotifyHttpsOptions& https) {
+    esp_http_client_config_t config{};
+    config.url = audio_url.c_str();
+    config.timeout_ms = kHttpTimeoutMs;
+    config.disable_auto_redirect = true;
+    if (https.ca_pem.empty()) {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+    } else {
+        config.cert_pem = https.ca_pem.c_str();
+    }
+    auto client = esp_http_client_init(&config);
+    if (!client) {
+        return false;
+    }
+
+    esp_http_client_set_header(client, "Accept", "audio/ogg");
+    esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    esp_err_t opened = ESP_OK;
+    if (!https.bearer_token.empty()) {
+        const std::string authorization = "Bearer " + https.bearer_token;
+        opened = esp_http_client_set_header(client, "Authorization", authorization.c_str());
+    }
+    if (opened == ESP_OK) {
+        opened = esp_http_client_open(client, 0);
+    }
+
+    bool success = false;
+    if (opened != ESP_OK) {
+        ESP_LOGE(TAG, "Media HTTPS open failed: %s", esp_err_to_name(opened));
+    } else if (esp_http_client_fetch_headers(client) < 0) {
+        ESP_LOGE(TAG, "Media HTTPS headers unavailable");
+    } else if (const int status = esp_http_client_get_status_code(client); status != 200) {
+        ESP_LOGW(TAG, "Media HTTPS request returned status %d", status);
+    } else {
+        success = PlayOgg(playback_id, [client](char* buffer, size_t length) {
+            const int count = esp_http_client_read(client, buffer, length);
+            return count == 0 && !esp_http_client_is_complete_data_received(client) ? -1 : count;
+        });
+    }
+    esp_http_client_cleanup(client);
+    return success;
+}
+
 void NotifyPlayer::WorkerTask() {
     std::string audio_url;
+    NotifyHttpsOptions https;
     uint32_t playback_id = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         audio_url = audio_url_;
+        https = std::move(https_);
         playback_id = playback_id_;
     }
 
-    bool success = false;
-    auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
-    if (http) {
-        http->SetTimeout(kHttpTimeoutMs);
-        http->SetHeader("Accept", "audio/ogg, application/ogg");
-        http->SetHeader("Accept-Encoding", "identity");
-        auto opened = http->Open("GET", audio_url);
-        if (opened) {
-            auto status = http->GetStatusCode();
-            if (status && *status >= 200 && *status < 300 && !IsCancelled(playback_id)) {
-                auto demuxer = std::make_unique<OggDemuxer>();
-                uint32_t media_position_ms = 0;
-                bool packet_error = false;
-                demuxer->OnPacket(
-                    [this, playback_id, &media_position_ms, &packet_error](
-                        const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
-                        if (packet_error || IsCancelled(playback_id)) {
-                            packet_error = true;
-                            return;
-                        }
-
-                        auto packet = std::make_unique<AudioStreamPacket>();
-                        packet->sample_rate = sample_rate;
-                        packet->frame_duration = frame_duration_ms;
-                        packet->playback_id = playback_id;
-                        packet->media_position_ms = media_position_ms;
-                        packet->payload.assign(data, data + size);
-
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (cancelled_ || !active_ || playback_id != playback_id_) {
-                                packet_error = true;
-                                return;
-                            }
-                            playback_drained_ = false;
-                        }
-
-                        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true)) {
-                            packet_error = true;
-                            return;
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            stream_started_ = true;
-                        }
-                        media_position_ms += frame_duration_ms;
-                    });
-
-                std::array<char, kHttpReadBufferSize> buffer;
-                while (!packet_error && !IsCancelled(playback_id)) {
-                    auto size = http->Read(buffer.data(), buffer.size());
-                    if (!size) {
-                        ESP_LOGE(TAG, "Notification HTTP read failed: %s",
-                                 size.error().ToString().c_str());
-                        break;
-                    }
-                    if (*size == 0) {
-                        success = demuxer->Finish();
-                        if (!success) {
-                            ESP_LOGE(
-                                TAG,
-                                "Notification Ogg stream ended before a complete audio stream");
-                        }
-                        break;
-                    }
-                    demuxer->Process(reinterpret_cast<const uint8_t*>(buffer.data()), *size);
-                    if (demuxer->HasError()) {
-                        packet_error = true;
-                    }
-                }
-            } else if (!status) {
-                ESP_LOGE(TAG, "Notification HTTP status failed: %s",
-                         status.error().ToString().c_str());
-            } else {
-                ESP_LOGE(TAG, "Notification HTTP request returned status %d", *status);
-            }
-        } else {
-            ESP_LOGE(TAG, "Failed to open notification HTTP request: %s",
-                     opened.error().ToString().c_str());
-        }
-        http->Close();
-        http.reset();
-    }
+    const bool success = https.ca_pem.empty() && https.bearer_token.empty()
+                             ? PlayNotification(playback_id, audio_url)
+                             : PlayHttps(playback_id, audio_url, https);
 
     FinishedCallback callback;
     uint32_t completed_playback_id = 0;

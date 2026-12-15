@@ -17,6 +17,11 @@ struct NotifySubtitle {
     std::string text;
 };
 
+struct NotifyHttpsOptions {
+    std::string ca_pem;
+    std::string bearer_token;
+};
+
 class NotifyPlayer {
 public:
     using SubtitleCallback = std::function<void(uint32_t playback_id, const std::string& text)>;
@@ -26,7 +31,8 @@ public:
     ~NotifyPlayer();
 
     bool Start(std::string audio_url, std::vector<NotifySubtitle> subtitles, uint32_t playback_id,
-               SubtitleCallback subtitle_callback, FinishedCallback finished_callback);
+               SubtitleCallback subtitle_callback, FinishedCallback finished_callback,
+               NotifyHttpsOptions https = {});
     void Stop();
     void OnPlaybackProgress(uint32_t playback_id, uint32_t media_position_ms);
     void OnPlaybackDrained();
@@ -37,6 +43,7 @@ private:
     AudioService& audio_service_;
     mutable std::mutex mutex_;
     std::string audio_url_;
+    NotifyHttpsOptions https_;
     std::vector<NotifySubtitle> subtitles_;
     std::string displayed_text_;
     SubtitleCallback subtitle_callback_;
@@ -56,6 +63,10 @@ private:
 
     static void WorkerEntry(void* arg);
     void WorkerTask();
+    bool PlayOgg(uint32_t playback_id, const std::function<int(char*, size_t)>& read);
+    bool PlayNotification(uint32_t playback_id, const std::string& audio_url);
+    bool PlayHttps(uint32_t playback_id, const std::string& audio_url,
+                   const NotifyHttpsOptions& https);
     bool IsCancelled(uint32_t playback_id) const;
     FinishedCallback CompleteLocked(uint32_t& playback_id);
 };
