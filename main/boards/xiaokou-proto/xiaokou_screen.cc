@@ -228,6 +228,8 @@ void XiaokouScreen::Diagnostics(std::string_view mode) {
         preview_until_ = esp_timer_get_time() + 10000000;
     printf("[screen] frames=%u touch_samples=%u brightness=%u desk_frames=%u errors=%u\n",
            draws_.load(), contacts_.load(), brightness(), ui_draws_.load(), draw_errors_.load());
+    printf("[screen] banner_frames=%u glance_frames=%u\n", banner_frames_.load(),
+           glance_frames_.load());
 }
 
 bool XiaokouScreen::SetTextFont(std::shared_ptr<LvglFont> font) {
@@ -328,7 +330,8 @@ bool XiaokouScreen::RefreshDeskView(int x, int y, const FaceFrame& face) {
             applied_font_ = requested_font_;
         }
     }
-    if (!XiaokouAppsUpdateView(desk_view_, visible)) {
+    bool banner = false;
+    if (!XiaokouAppsUpdateView(desk_view_, visible, banner)) {
         ui_visible_ = false;
         return false;
     }
@@ -338,14 +341,23 @@ bool XiaokouScreen::RefreshDeskView(int x, int y, const FaceFrame& face) {
         ui_visible_ = true;
         cache_valid_ = false;
     }
-    if (XiaokouAppsShowFace()) {
+    const bool show_face = XiaokouAppsShowFace();
+    if (show_face) {
         RenderFace(face, x, y);
         lv_obj_remove_flag(ui_face_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_invalidate(ui_face_);
     } else {
         lv_obj_add_flag(ui_face_, LV_OBJ_FLAG_HIDDEN);
     }
+    const auto frames = ui_draws_.load();
+    const auto errors = draw_errors_.load();
     lv_refr_now(ui_display_);
+    if (banner && frames != ui_draws_.load() && errors == draw_errors_.load()) {
+        ++banner_frames_;
+        if (show_face && face.gaze_x > 0.5f && face.gaze_y < -0.6f) {
+            ++glance_frames_;
+        }
+    }
     return true;
 }
 

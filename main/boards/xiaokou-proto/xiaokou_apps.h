@@ -13,7 +13,7 @@ void StartXiaokouApps();
 void XiaokouAppsNetwork(bool online);
 void XiaokouAppsControl(xk::apps::Control control);
 void XiaokouAppsSwipe(int dx, int dy, int y, int height, int width);
-bool XiaokouAppsUpdateView(xk::apps::DeskView& view, bool visible);
+bool XiaokouAppsUpdateView(xk::apps::DeskView& view, bool visible, bool& banner);
 bool XiaokouAppsShowFace();
 
 void XiaokouAppsPcm(const int16_t* samples, size_t count, bool playback);

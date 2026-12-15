@@ -159,7 +159,7 @@ public:
     void network(bool online);
     void control(Control command);
     void swipe(int dx, int dy, int y, int height, int width);
-    bool update_view(DeskView& view, bool visible);
+    bool update_view(DeskView& view, bool visible, bool& banner);
     void pcm(const int16_t* samples, size_t count, AudioSource source);
     bool dancing() const { return dancing_.load(); }
     bool dnd() const { return dnd_.load(); }
@@ -304,10 +304,12 @@ void Controller::swipe(int dx, int dy, int y, int height, int width) {
     publish_flags();
 }
 
-bool Controller::update_view(DeskView& view, bool visible) {
+bool Controller::update_view(DeskView& view, bool visible, bool& banner) {
     const std::lock_guard lock(mutex_);
     std::tm local{};
-    return view.update(apps_, spectrum_, now_ms(), local_time(local) ? &local : nullptr, visible);
+    const auto now = now_ms();
+    banner = visible && !apps_.drawer() && apps_.banner_visible(now);
+    return view.update(apps_, spectrum_, now, local_time(local) ? &local : nullptr, visible);
 }
 
 void Controller::pcm(const int16_t* samples, size_t count, AudioSource source) {
@@ -1077,8 +1079,8 @@ void XiaokouAppsControl(Control control) { desk().control(control); }
 void XiaokouAppsSwipe(int dx, int dy, int y, int height, int width) {
     desk().swipe(dx, dy, y, height, width);
 }
-bool XiaokouAppsUpdateView(DeskView& view, bool visible) {
-    return desk().update_view(view, visible);
+bool XiaokouAppsUpdateView(DeskView& view, bool visible, bool& banner) {
+    return desk().update_view(view, visible, banner);
 }
 bool XiaokouAppsShowFace() { return desk().active() == Page::Face; }
 void XiaokouAppsPcm(const int16_t* samples, size_t count, bool playback) {

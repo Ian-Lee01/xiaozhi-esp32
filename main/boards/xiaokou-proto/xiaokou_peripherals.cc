@@ -280,7 +280,7 @@ public:
     }
 
     void GlanceForApp(bool notification) {
-        const int64_t until = esp_timer_get_time() + 1'100'000;
+        const int64_t until = esp_timer_get_time() + (notification ? 3'800'000 : 1'100'000);
         app_glance_.store(notification ? until : -until);
     }
 

@@ -55,6 +55,7 @@ private:
     std::shared_ptr<LvglFont> applied_font_;
     std::atomic<int> peak_{};
     std::atomic<unsigned> ui_draws_{};
+    std::atomic<unsigned> banner_frames_{}, glance_frames_{};
     std::atomic<unsigned> draw_errors_{};
     std::atomic<unsigned> draws_{}, contacts_{};
     std::atomic<int64_t> preview_until_{}, still_until_{};
